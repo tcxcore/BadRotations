@@ -260,6 +260,8 @@ local dualUnitQueryList = {
 
 -- 无单位参数但在启用 Secret Value 的客户端（11.x+/12.x/Forever）上可能返回加密标记的全局状态查询函数
 local plainGlobalQueryList = {
+	"FindBaseSpellByID",
+	"FindSpellBookSlotBySpellID",
 	"GetActionInfo",
 	"GetBonusBarOffset",
 	"GetCallPetSpellInfo",
@@ -1216,6 +1218,34 @@ br.unlockers:registerAdapter("TCX", function(unlockers)
 				return unwrapValue(_G.C_SpellBook.IsSpellKnown(spellID, bank)) and true or false
 			end
 			return false
+		end
+	end
+
+	-- 动态替换技能（如雷霆轰击 435222 / 浴血奋战 335096 / 粉碎打击 335097）基础法术与法术书槽位查询兼容：
+	-- Spell.lua 的 isActiveOverride 与 isSpellInSpellbook 依赖旧全局 FindBaseSpellByID / FindSpellBookSlotBySpellID
+	if nativeGlobals.FindBaseSpellByID == nil then
+		b.FindBaseSpellByID = function(spellID)
+			if spellID == nil then return nil end
+			if _G.C_SpellBook and type(_G.C_SpellBook.FindBaseSpellByID) == "function" then
+				return unwrapValue(_G.C_SpellBook.FindBaseSpellByID(spellID))
+			end
+			if _G.C_Spell and type(_G.C_Spell.GetBaseSpell) == "function" then
+				return unwrapValue(_G.C_Spell.GetBaseSpell(spellID))
+			end
+			return spellID
+		end
+	end
+
+	if nativeGlobals.FindSpellBookSlotBySpellID == nil then
+		b.FindSpellBookSlotBySpellID = function(spellID, isPet)
+			if spellID == nil then return nil end
+			if _G.C_SpellBook and type(_G.C_SpellBook.FindSpellBookSlotForSpell) == "function" then
+				local bank = isPet
+					and (_G.Enum and _G.Enum.SpellBookSpellBank and _G.Enum.SpellBookSpellBank.Pet or 1)
+					or (_G.Enum and _G.Enum.SpellBookSpellBank and _G.Enum.SpellBookSpellBank.Player or 0)
+				return unwrapValue(_G.C_SpellBook.FindSpellBookSlotForSpell(spellID, bank))
+			end
+			return nil
 		end
 	end
 

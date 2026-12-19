@@ -6,6 +6,7 @@ br.lists.spells.WARRIOR[72] = {
                 crushingBlow = 335097,
                 enrage       = 184361,
                 execute      = 5308,
+                thunderBlast = 435222, -- 山丘领主触发雷霆轰击时替换雷霆一击的主动技能 ID
                 whirlwind    = 190411,
             },
             buffs     = {
@@ -26,6 +27,7 @@ br.lists.spells.WARRIOR[72] = {
                 opportunist         = 456120,
                 recklessness        = 1719,
                 suddenDeath         = 280776,
+                thunderBlast        = 435615, -- 雷霆轰击触发增益 Buff ID
                 -- whirlwind            = 85739,
             },
             debuffs   = {
