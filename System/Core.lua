@@ -102,7 +102,8 @@ end)
 --           the log files were written in that gap: a hitch with little BR time in it isn't BR's. (Exactly 100 ms gaps
 --           are the game's 10 FPS cap while its window is in the background: not counted.)
 --   SPIKE   BR's own work in one frame took SPIKE_LINE_MS or more, by step (every frame over SPIKE_MS is counted in
---           the minute line)
+--           the minute line), with the addon memory before and after the frame: a drop means the garbage collector
+--           ran inside it (2026-11-25: rare 40-160 ms single-frame ticks, GC suspected, not shown)
 --   FLUSH   writing the log files took FLUSH_MS or more (they're written once a second, System/Logging.lua)
 --   minute  once a minute: FPS, BR's milliseconds per frame (average, worst, share of real time), spikes over
 --           SPIKE_MS by size and by step, hitches, log writes
@@ -111,6 +112,12 @@ end)
 -- engine ~5.5 ms in them), one hitch after the load (184 ms, BR 3.4 ms of it).
 local HITCH_SECONDS, SPIKE_MS, SPIKE_LINE_MS, FLUSH_MS, SUMMARY_SECONDS, QUIET_SECONDS = 0.12, 10, 20, 5, 60, 15
 local perfWrite
+-- A minute out of combat with this many spikes starts the deep profile (Logs/Cpu.log, Debugging.lua) by itself, up to
+-- AUTO_PROFILE_RUNS times a session: the idle spike bursts (2026-11-16 on: ~11 ms rotation ticks, up to one a second,
+-- with every other log silent) come and go, and nobody is at the keyboard for /br cpu all when they do.
+local AUTO_PROFILE_SPIKES, AUTO_PROFILE_SECONDS, AUTO_PROFILE_RUNS = 20, 30, 2
+local autoProfiles = 0
+
 local function perfLine(text)
     perfWrite = perfWrite or (br.log and br.log.file and br.log:file("Perf.log", 2000))
     if perfWrite then perfWrite(text) end
@@ -152,7 +159,7 @@ local function perfContext()
     return ("combat %s, power %s, objects %s"):format(br.game.UnitAffectingCombat("player") and "yes" or "no",
         core:isPowerOff() and "off" or "on", tostring(objects or "?"))
 end
-local function perfFrame(elapsed, total)
+local function perfFrame(elapsed, total, kbBefore, kbAfter)
     local now = br.game.GetTime()
     if perf.since == nil then perfReset(now); perf.quietUntil = now + QUIET_SECONDS end
     local quiet = now < perf.quietUntil
@@ -187,7 +194,8 @@ local function perfFrame(elapsed, total)
             end
         end
         if total >= SPIKE_LINE_MS then
-            perfLine(("SPIKE BR %.1f ms in one frame: %s | %s"):format(total, perfSteps(perf.timing, total), perfContext()))
+            perfLine(("SPIKE BR %.1f ms in one frame: %s | %s | memory %.0f -> %.0f KB (%+.0f)"):format(total,
+                perfSteps(perf.timing, total), perfContext(), kbBefore, kbAfter, kbAfter - kbBefore))
         end
     end
     perf.frames, perf.brTotal = perf.frames + 1, perf.brTotal + total
@@ -200,6 +208,14 @@ local function perfFrame(elapsed, total)
                 perf.spikes, perf.sizes[1], perf.sizes[2], perf.sizes[3], perfStepSummary(), perf.hitches,
                 perf.hitchMax * 1000, perf.flushes, perf.flushes > 0 and perf.flushTotal / perf.flushes or 0,
                 perf.flushMax, perfContext()))
+        local cpu = br.debug and br.debug.cpu
+        if perf.spikes >= AUTO_PROFILE_SPIKES and autoProfiles < AUTO_PROFILE_RUNS and cpu and cpu.profileAll
+            and not br.game.UnitAffectingCombat("player")
+        then
+            autoProfiles = autoProfiles + 1
+            perfLine(("deep profile started by itself after %d spikes in the minute (Logs\\Cpu.log)"):format(perf.spikes))
+            cpu:profileAll(AUTO_PROFILE_SECONDS)
+        end
         perfReset(now)
     end
 end
@@ -229,15 +245,20 @@ local function pulse(elapsed)
 end
 local function update(_, elapsed)
     if core.loading then return end
-    local clock = br.game.debugprofilestop
+    local clock, memory = br.game.debugprofilestop, br.game.collectgarbage
+    local kbBefore = memory("count")
     local started = clock()
     local timing = perf.timing
     for key in pairs(timing) do timing[key] = nil end
     br.lifecycle.timing = timing
     pulse(elapsed)
     br.lifecycle.timing = nil
+    -- An unlocker with its own profiler gets each step's time this frame too (Unlockers/README.md: perfAdd)
+    local perfAdd = br.unlockers and br.unlockers.perfAdd
+    if perfAdd then for key, ms in pairs(timing) do perfAdd(key, ms) end end
     br.debug.cpu:updateDebug(started, "pulse")
-    perfFrame(elapsed, clock() - started)
+    local total = clock() - started
+    perfFrame(elapsed, total, kbBefore, memory("count"))
 end
 
 -- The frame loop, from when the player first enters the world

@@ -53,7 +53,10 @@ local function emulateAppend()
     br.client.overrides.WriteFile = function(path, text, append, ...)
         if append then
             local ok, current = pcall(read, path)
-            if ok and type(current) == "string" then text = current .. text end
+            -- a read that failed would turn the append into a write of the new text alone: the file kept, the
+            -- caller told (false); a file not there yet reads nil and is made
+            if not ok then return false end
+            if type(current) == "string" then text = current .. text end
         end
         return write(path, text, false, ...)
     end
@@ -94,6 +97,10 @@ function unlockers:loadUnlockerAPI()
         if DiesalStyle.SetMediaPath then
             DiesalStyle:SetMediaPath("Interface\\AddOns\\Media\\", "Interface\\AddOns\\BadRotations\\Libs\\DiesalStyle-1.0\\Media\\")
             DiesalStyle:ReloadMedia()
+            if DiesalStyle.GetLoadingMedia and not DiesalStyle:GetLoadingMedia("texture", "DiesalGUIcons") then
+                br.log:warning("BR's icons and fonts aren't installed: copy BadRotations' \"3rd Party Files\\Media\" folder"
+                    .. " to Interface\\AddOns\\Media in your WoW folder, then /reload.")
+            end
         end
     end
     return unlocked

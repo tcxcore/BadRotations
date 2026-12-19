@@ -30,9 +30,14 @@ local function refusalKey(name)
 	return (name:lower():gsub("[^%w]", ""))
 end
 
+local keyOf = {} -- spell ID -> its refusal key: refusals are recorded on most cast attempts, every tick
 local function refusalEntry(spellID)
 	local name = br.functions.spell:getName(spellID)
-	local key = refusalKey(name)
+	local key = spellID and keyOf[spellID]
+	if key == nil then
+		key = refusalKey(name)
+		if spellID and key then keyOf[spellID] = key end
+	end
 	if not key then return nil end
 	local entry = refusals[key]
 	if not entry then
@@ -319,8 +324,14 @@ local function gateDoubleCast(ctx, thisUnit, castType, allTalents, allSpells) --
 	-- covered by the casting checks instead; measuring from when the last one landed
 	-- would block pre-casting the same spell behind itself.
 	if ctx.rawCastTime > 0 then return true end
-	local elapsed = br.game.GetTime() - ctx.lastCastTime
-	local window  = ctx.gcdMax + ctx.latency
+	-- From BR's own send when that is the cast that went off: the success event comes a round trip after the
+	-- send, and adding latency to that held a repeated instant (Claw after Claw) 0.1-0.2 s past the global
+	-- cooldown, while any other spell went out at its end. A key press or a failed send has no such send
+	-- before the success: measured from the success, with the latency, as before.
+	local from, window = ctx.lastCastTime, ctx.gcdMax + ctx.latency
+	local sentAt = E.sentAt and E.sentAt[ctx.spellID]
+	if sentAt ~= nil and sentAt <= from and from - sentAt <= 1 then from, window = sentAt, ctx.gcdMax end
+	local elapsed = br.game.GetTime() - from
 	if elapsed > window then return true end
 	return false, "DOUBLE_CAST",
 		string.format("cast %.2fs ago, window=%.2fs (GCD %.2fs + lat %.0fms)",
@@ -346,6 +357,14 @@ local function gateDiesSoon(ctx, thisUnit, castType, allTalents, allSpells) -- l
 	return false, "DIES_SOON", string.format("castTime=%.2fs wait=%.2fs TTD=%.2fs", plain(castSeconds), plain(wait), plain(ttd))
 end
 
+-- IsSpellUsable answers for your target's combo points: a finisher at another enemy that holds them reads
+-- unusable (2026-11-27 logs: Claw at 5/5 on a Voidwalker while Bite and Rip read NOT_USABLE). The game decides there.
+local function holdsComboPointsOffTarget(thisUnit)
+	if thisUnit == nil or br.game.UnitIsUnit(thisUnit, "target") or br.game.UnitIsFriend(thisUnit, "player") then return false end
+	local points = br.functions.power:getPower(thisUnit, 4)
+	return br.functions.misc:canUseValue(points) and points > 0
+end
+
 local function gateUsable(ctx, thisUnit, castType, allTalents, allSpells) -- luacheck: ignore 212
 	-- Pet abilities live in the pet spellbook; C_Spell.IsSpellUsable on the player
 	-- returns false regardless of the actual pet cooldown/focus state — check focus directly.
@@ -365,12 +384,12 @@ local function gateUsable(ctx, thisUnit, castType, allTalents, allSpells) -- lua
 		end
 		return true
 	end
-	-- Clearcasting / Omen of Clarity: the next cast is free, so promised power doesn't matter
-	local freeCast = br.functions.aura:isBuffUp("clearcasting")
+	-- A discount (Clearcasting, Omen of Clarity) is in the cost the game reports: on Forever Ravage, Rake, Claw and
+	-- Ferocious Bite read Energy 0 under Clearcasting (2026-11-22 Cast.log); a shortcut that treated every spell as
+	-- free sent Cat Form 9 times in 2 s on too little mana (2026-11-21 16:55), and TBC Shaman's takes only 40% off.
 	-- IsSpellUsable returns false when the player lacks resources, wrong form, etc.
 	-- nil means "usable but no resource requirement" — treat as pass.
-	if ctx.isUsable ~= false then
-		if freeCast then return true end
+	if ctx.isUsable ~= false or (not ctx.insufficientPower and holdsComboPointsOffTarget(thisUnit)) then
 		-- Power earlier casts have taken but the client hasn't charged yet isn't available
 		local affordable, detail = E.affordableAfterPromised(ctx.spellID)
 		if not affordable then return false, "NOT_USABLE", detail end
@@ -379,14 +398,12 @@ local function gateUsable(ctx, thisUnit, castType, allTalents, allSpells) -- lua
 		if affordable then return true end
 		return false, "NOT_USABLE", detail
 	end
-	-- Clearcasting / free-next-cast fix: IsSpellUsable reports a spell as unusable when we
-	-- can't afford its BASE cost, even though an Omen-of-Clarity-style proc makes the next
-	-- cast free (TBC's IsSpellUsable does not pre-account for the proc, so a low-energy Shred
-	-- during Clearcasting would otherwise be skipped). Bypass ONLY when the sole failure is
-	-- insufficient power (not a wrong-form/other failure) AND the active spec has a live
-	-- clearcasting buff. Nil-guarded so specs without a "clearcasting" buff are unaffected.
-	if ctx.insufficientPower and freeCast then
-		return true
+	-- TBC's IsSpellUsable says short of power on the base cost while Clearcasting is up (a low-energy Shred
+	-- would be skipped): then, and only for power, the cost the game reports decides
+	if ctx.insufficientPower and br.functions.aura:isBuffUp("clearcasting") then
+		local affordable, detail = E.affordableAfterPromised(ctx.spellID)
+		if affordable then return true end
+		return false, "NOT_USABLE", detail
 	end
 	return false, "NOT_USABLE",
 		"IsSpellUsable=false (wrong form / insufficient power)"
@@ -456,6 +473,17 @@ end
 -- the context (about eight more game calls) is only built for spells that might pass. Same gate,
 -- same refusal record and debug line as the full gate run.
 local precheckCtx = {}
+local knownAt, knownOf = nil, {}
+local function knownThisFrame(spellID)
+	local now = br.game.GetTime()
+	if now ~= knownAt then knownAt = now; br.game.wipe(knownOf) end
+	local known = knownOf[spellID]
+	if known == nil then
+		known = br.functions.spell:isKnown(spellID) and true or false
+		knownOf[spellID] = known
+	end
+	return known
+end
 -- Returns true (and the cooldown it read, for the context) when the spell might pass.
 function E.cooldownPrecheck(spellID, castType, isAbleCheck)
 	if castType == "pet" or E.castTimers == nil then return true end
@@ -467,7 +495,8 @@ function E.cooldownPrecheck(spellID, castType, isAbleCheck)
 	-- The game gives a spell the character doesn't have the GCD as its cooldown, so during the GCD it
 	-- would be refused as GCD_BLOCKED here, before the known gate: say it isn't known (2026-10-26:
 	-- Earth Shock at level 3 went NOT_KNOWN / GCD_BLOCKED by turns in Gate.log)
-	if castType ~= "known" and not br.functions.spell:isKnown(spellID) then
+	-- (a cooldown refusal only, asked once a frame per spell: during the GCD ~40 spells a tick land here)
+	if (reason == "GCD_BLOCKED" or reason == "ON_COOLDOWN") and castType ~= "known" and not knownThisFrame(spellID) then
 		reason, detail = "NOT_KNOWN", "isKnown=false castType=" .. tostring(castType)
 	end
 	E.recordRefusal(spellID, reason, detail)
@@ -533,10 +562,6 @@ local function gateHardCC(ctx, thisUnit, castType, allTalents, allSpells) -- lua
 	then
 		local event = br.functions.combat.hasHardControl and select(2, br.functions.combat:hasHardControl())
 		return false, "HARD_CC", "cannotCast=true, " .. tostring(event and event.locType)
-	end
-	local incapacitated, locType = br.functions.combat:isIncapacitated(ctx.spellID)
-	if incapacitated then
-		return false, "HARD_CC", "isIncapacitated=true, " .. tostring(locType)
 	end
 	return true
 end
@@ -645,28 +670,38 @@ end
 -- gate runner entirely and reuse the cached ctx.
 --
 -- WoW Lua is single-threaded and synchronous: no C-side game state changes
--- between two calls in the same rotation tick, so reusing the gate result is
--- always correct.  The cache TTL (50 ms) is intentionally shorter than the
--- engine update rate so that stale entries from previous ticks are never used.
+-- between two calls in the same frame, so reusing the gate result is correct
+-- until BR itself acts. An entry holds for its own frame (GetTime is the
+-- frame's time) and until the next send, item use or cast stop (cast.actions):
+-- a send promises power, which the gates of a later cast in the same tick
+-- must see (20 Rage: Maul passed, Demoralizing Roar went out, Maul was sent on
+-- the Rage already promised).
 -- ─────────────────────────────────────────────────────────────────────────────
 
-local GATE_CACHE_TTL = 0.05 -- seconds
 local gateCache = {}
+local nextSweep = 0 -- keys hold a unit (per-mob picks): entries of killed mobs are never asked for again
 
 function E.gateCacheKey(spellID, castType, thisUnitArg)
 	return tostring(spellID) .. "|" .. tostring(castType or "norm") .. "|" .. tostring(thisUnitArg or "nil")
 end
 
 function E.gateCacheStore(key, ctx)
-	gateCache[key] = { ctx = ctx, expiresAt = br.game.GetTime() + GATE_CACHE_TTL }
+	local now = br.game.GetTime()
+	if now >= nextSweep then
+		nextSweep = now + 1
+		for k, entry in pairs(gateCache) do
+			if entry.at ~= now then gateCache[k] = nil end
+		end
+	end
+	gateCache[key] = { ctx = ctx, at = now, actions = br.engines.cast.actions }
 end
 
 -- Returns the cached ctx if valid, nil otherwise.
 function E.gateCacheGet(key)
 	local entry = gateCache[key]
-	if entry and br.game.GetTime() < entry.expiresAt then
+	if entry and entry.at == br.game.GetTime() and entry.actions == br.engines.cast.actions then
 		return entry.ctx
 	end
-	gateCache[key] = nil -- expired; clear slot
+	gateCache[key] = nil -- another frame, or BR acted since: clear slot
 	return nil
 end

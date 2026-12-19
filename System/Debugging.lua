@@ -916,9 +916,9 @@ function br.debug.idle:watch(paused)
         return
     end
     idleRuns = idleRuns + 1
-    -- swinging at a target in melee isn't idle: it restarts the clock, as an action does (2026-11-01: 10 s of
+    -- swinging at a unit in melee isn't idle: it restarts the clock, as an action does (2026-11-01: 10 s of
     -- swings were logged as idle the moment the target died)
-    if br.functions.unit:isAutoAttacking() and br.game.UnitExists("target") and br.functions.range:getDistance("target") < 5 then
+    if br.functions.unit:isSwinging() then
         lastActionAt = now
         return
     end
@@ -1058,7 +1058,7 @@ end)
 -- BR's previous send. Called by the cast dispatcher (noteSend) just before each send.
 ----------------------------------------------------------------------------------------------------
 br.debug.cast = br.debug.cast or {}
-local castWrite = br.log:file("Cast.log", 150)
+local castWrite = br.log:file("Cast.log", 300) -- 114 lines in 4 hours of play (2026-11-18)
 local lastSend, previousSend -- { name, at, behind, remain, window, gcd, pushbacks }
 local pushbacks = 0          -- UNIT_SPELLCAST_DELAYED on the player's current cast
 
@@ -1077,24 +1077,42 @@ local function describeSend(send, now)
 end
 
 -- Where the player and the unit were at each send, for an "Out of range" refusal of it (noteOutOfRange)
+-- " toward" / " away" for a moving unit (facing the other or not), "" standing
+local function heading(unit, other, speed)
+    if speed <= 0 then return "" end
+    local facing = br.functions.unit:getFacing(unit, other)
+    return facing == true and " toward" or facing == false and " away" or ""
+end
 local function rangeState(unit)
     local rangeFns = br.functions.range
-    return ("edge %.2fyd, BR distance %.2fyd, you moving %.1f yd/s, it moving %.1f yd/s"):format(
-        plainNumber(rangeFns:getEdgeDistance("player", unit) or -1), plainNumber(rangeFns:getDistance(unit) or -1),
-        plainNumber(br.game.GetUnitSpeed("player") or 0), plainNumber(br.game.GetUnitSpeed(unit) or 0))
+    local mySpeed, itsSpeed = plainNumber(br.game.GetUnitSpeed("player") or 0), plainNumber(br.game.GetUnitSpeed(unit) or 0)
+    local myReach, itsReach = rangeFns:getCombatReach("player"), rangeFns:getCombatReach(unit)
+    local _, _, height = rangeFns:getCenterDistance("player", unit)
+    return ("edge %.2fyd (melee edge limit %.2f, reaches %.2f + %.2f), BR distance %.2fyd, you moving %.1f yd/s%s, it moving %.1f yd/s%s, latency %d ms, height %s"):format(
+        plainNumber(rangeFns:getEdgeDistance("player", unit) or -1),
+        plainNumber(rangeFns:getMeleeReach("player", unit) - myReach - itsReach), plainNumber(myReach), plainNumber(itsReach),
+        plainNumber(rangeFns:getDistance(unit) or -1),
+        mySpeed, heading("player", unit, mySpeed), itsSpeed, heading(unit, "player", itsSpeed),
+        math.floor(br.functions.misc:getHomeLatency() * 1000 + 0.5), height and ("%+.1f"):format(plainNumber(height)) or "?")
 end
 local sentRange -- { guid, at, state }: the last send at a unit other than the player
+local rangeRefused -- { spellID, guid, at, retry = its next send's sentRange }: the last "Out of range" refusal
+local noteBehindSend -- below, with the behind refusal lines
 
 function br.debug.cast:noteSend(spellID, thisUnit)
     local now = br.game.GetTime()
     if thisUnit ~= nil and thisUnit ~= "player" and br.game.UnitExists(thisUnit) then
         sentRange = { guid = br.game.UnitGUID(thisUnit), at = now, state = rangeState(thisUnit) }
+        noteBehindSend(spellID, thisUnit)
+        local refused = rangeRefused
+        if refused and refused.spellID == spellID and refused.guid == sentRange.guid then refused.retry = sentRange end
     end
     local behind, remain = currentCast(now)
     previousSend = lastSend
     lastSend = { spellID = spellID, name = printable(br.functions.spell:getName(spellID)), at = now, behind = behind,
         remain = remain, window = br.engines.cast:getQueueWindow(), gcd = br.functions.spell:getGlobalCD() or 0,
-        cd = br.functions.spell:getSpellCD(spellID) or 0, pushbacks = pushbacks }
+        cd = br.functions.spell:getSpellCD(spellID) or 0, pushbacks = pushbacks,
+        speed = plainNumber(br.game.GetUnitSpeed("player") or 0), target = br.game.UnitGUID("target") }
     if behind then
         castWrite(("pre-cast %s behind %s: %.2fs left, window %.2fs, GCD %.2fs, pushbacks %d, latency %dms | previous send %s"):format(
             lastSend.name, behind, remain or -1, lastSend.window, lastSend.gcd, pushbacks,
@@ -1119,6 +1137,12 @@ function br.debug.cast:noteBleed(unitName, npcID, spellName, what)
     castWrite(("BLEED %s → %s (NPC %s): %s"):format(printable(spellName), printable(unitName or "?"), tostring(npcID), what))
 end
 
+-- A debuff of yours that keeps not showing on a unit after BR's cast (cast:debuffTakes, Engines/Cast/Tracking.lua)
+function br.debug.cast:noteUntaken(thisUnit, debuffName, misses, hold)
+    castWrite(("DEBUFF NOT TAKING %s → %s: not on it after %d casts in a row, not asked for again for %d s"):format(
+        printable(debuffName), printable(br.game.UnitName(thisUnit) or "?"), misses, hold))
+end
+
 -- A spell sent (cast dispatcher): written when BR counts it as a heal, or its description speaks of healing
 function br.debug.cast:noteHealSent(spellID, thisUnit, castShowing)
     if healLines >= HEAL_LINES then return end
@@ -1129,7 +1153,7 @@ function br.debug.cast:noteHealSent(spellID, thisUnit, castShowing)
     healLines = healLines + 1
     local _, left = currentCast(br.game.GetTime())
     castWrite(("HEAL SENT %s %d → %s: amount %s (rank amount %s, helpful %s, harmful %s, description \"%s\") | cast showing at the send %s%s | %s"):format(
-        printable(spellFns:getName(spellID)), spellID, printable(br.game.UnitName(thisUnit) or thisUnit),
+        printable(spellFns:getName(spellID)), spellID, (br.game.UnitName(thisUnit) and unitName(thisUnit) or printable(thisUnit)),
         amount and ("%.0f"):format(amount) or "none", tostring(spellFns:getRankAmount(spellID)),
         tostring(C.IsSpellHelpful(spellID)), tostring(C.IsSpellHarmful(spellID)), desc:sub(1, 70),
         castShowing and "yes" or "no", left and (" (%.2fs left)"):format(left) or "", healthState(thisUnit)))
@@ -1141,7 +1165,7 @@ function br.debug.cast:noteHealItem(itemID, thisUnit)
     healLines = healLines + 1
     local casting, left = currentCast(br.game.GetTime())
     castWrite(("HEAL ITEM %s at %s: %s | casting %s%s"):format(printable(br.game.C_Item.GetItemInfo(itemID) or itemID),
-        printable(br.game.UnitName(thisUnit) or thisUnit), healthState(thisUnit), casting or "nothing",
+        (br.game.UnitName(thisUnit) and unitName(thisUnit) or printable(thisUnit)), healthState(thisUnit), casting or "nothing",
         left and (" (%.2fs left)"):format(left) or ""))
 end
 
@@ -1187,6 +1211,27 @@ function br.debug.cast:noteNoAnswer(entry, nextText)
         tostring(br.game.InCombatLockdown())))
 end
 
+-- The game said "Can't do that while stunned" (the first of a stun): what's on you, and what the loss-of-control data
+-- BR's HARD_CC gate reads says. 2026-12-05: two stuns it didn't show; which effects does it miss?
+function br.debug.cast:noteStunned()
+    local debuffs = {}
+    for i = 1, 16 do
+        local info = br.game.C_UnitAuras.GetDebuffDataByIndex("player", i)
+        if not info then break end
+        debuffs[#debuffs + 1] = ("%s (%s)"):format(printable(info.name), tostring(plainNumber(info.spellId)))
+    end
+    local loc, LoC = {}, br.game.C_LossOfControl
+    local count = LoC and LoC.GetActiveLossOfControlDataCount and LoC.GetActiveLossOfControlDataCount()
+    for i = 0, (count or -1) do -- 0 as well, as hasHardControl reads
+        local event = LoC.GetActiveLossOfControlData(i)
+        if event then loc[#loc + 1] = ("%s %s"):format(printable(event.locType), printable(event.spellID)) end
+    end
+    castWrite(("STUNNED (the game's refusal): your debuffs %s | loss of control %s%s | HARD_CC sees it %s"):format(
+        #debuffs > 0 and table.concat(debuffs, ", ") or "none", tostring(plainNumber(count)),
+        #loc > 0 and (" (" .. table.concat(loc, ", ") .. ")") or "",
+        tostring(br.functions.combat:hasHardControl() and true or false)))
+end
+
 -- The game refused a BR cast with "Out of range" (2026-10-19: Ravage from Prowl refused in 4 of 6
 -- openers while moving in, sent again 0.5 s later and accepted): where both were at the send and now.
 function br.debug.cast:noteOutOfRange(spellID, guid)
@@ -1197,6 +1242,57 @@ function br.debug.cast:noteOutOfRange(spellID, guid)
         printable(br.functions.spell:getName(spellID)), unitName(unit),
         sent and (" (%.2fs before)"):format(br.game.GetTime() - sent.at) or "", sent and sent.state or "?",
         rangeState(unit)))
+    rangeRefused = { spellID = spellID, guid = guid, at = br.game.GetTime() }
+end
+
+-- The spell's next send at that unit landed (within RANGE_RETRY seconds of the refusal): where both were at that
+-- send. 2026-11-18: 8 refusals well inside BR's limit (Ravage at edge 1.4 of 2.88 while prowling in, Rake with the
+-- mob running in); a retry that lands farther out than the refused send says distance wasn't the reason.
+local RANGE_RETRY = 5
+function br.debug.cast:noteRangeLanded(spellID)
+    local refused = rangeRefused
+    if refused == nil or refused.spellID ~= spellID then return end
+    rangeRefused = nil
+    local retry, now = refused.retry, br.game.GetTime()
+    if retry == nil or retry.at - refused.at > RANGE_RETRY or now - retry.at > 1.5 then return end
+    local unit = br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(refused.guid)
+    castWrite(("RANGE LANDED %s → %s %.2fs after the refusal, at that send (%.2fs before): %s"):format(
+        printable(br.functions.spell:getName(spellID)), unit and unitName(unit) or "?", retry.at - refused.at,
+        now - retry.at, retry.state))
+end
+br.engines.cast:onPlayerCast({ "UNIT_SPELLCAST_SUCCEEDED" }, function(_, _, _, spellID) br.debug.cast:noteRangeLanded(spellID) end)
+
+-- A cast of BR's interrupted: what could have done it. 2026-11-18: a Healing Touch at 16% health interrupted 0.1 s
+-- after the send, and no log said whether the player moved, a mob did it or BR's next send did.
+function br.debug.cast:noteInterrupted(spellID)
+    local send = lastSend and lastSend.spellID == spellID and lastSend
+        or previousSend and previousSend.spellID == spellID and previousSend or nil
+    local now = br.game.GetTime()
+    if send == nil or send.interruptNoted or now - send.at > 15 then return end
+    send.interruptNoted = true
+    -- 2026-11-18: 4 of 4 interrupted heals right after a kill came in the same instant as a loot window the player
+    -- opened by hand
+    local lootAt = br.engines.lootEngine and br.engines.lootEngine.windowOpenedAt
+    castWrite(("INTERRUPTED %s %.2fs after the send: you moving %.1f yd/s (%.1f at the send), falling %s, crowd controlled %s, your target %s, loot window opened %s, BR's send after it %s | %s"):format(
+        send.name, now - send.at, plainNumber(br.game.GetUnitSpeed("player") or 0), send.speed or -1,
+        tostring(br.game.IsFalling() and true or false), tostring(br.functions.combat:hasHardControl() and true or false),
+        br.game.UnitGUID("target") == send.target and "the same" or "changed",
+        lootAt and now - lootAt <= 15 and ("%.2fs ago"):format(now - lootAt) or "no",
+        send ~= lastSend and describeSend(lastSend, now) or "none", healthState("player")))
+end
+br.engines.cast:onPlayerCast({ "UNIT_SPELLCAST_INTERRUPTED" }, function(_, _, _, spellID) br.debug.cast:noteInterrupted(spellID) end)
+
+-- BR's interacts with a corpse or an object (loot engine, tracker), for the REFUSED line below
+local lastInteract -- { at, what }
+function br.debug.cast:noteInteract(what)
+    lastInteract = { at = br.game.GetTime(), what = printable(what) }
+end
+
+-- The combat log said a unit is immune to a spell of yours (cast:noteImmune): the spell is left alone on it
+function br.debug.cast:noteImmune(spellID, guid, byKind)
+    local unit = guid and br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(guid)
+    castWrite(("IMMUNE %s → %s: %s"):format(printable(br.functions.spell:getName(spellID)), unit and unitName(unit) or "?",
+        byKind and "not sent at that kind of mob again this session" or "not sent at that unit for 10 sec"))
 end
 
 -- The game refused a BR cast with "Target is too low level" (2026-11-14: Mark of the Wild on a low-level Warlock), at
@@ -1214,7 +1310,8 @@ end
 -- The game refused a BR cast with "Not enough <power>" (2026-11-15, Forever: Cat Form refused 129 times on 21-64
 -- mana while BR's gate let it through). What the cost API gave for it, raw, and what BR made of it, to find which
 -- field holds the cost the gate missed.
-function br.debug.cast:notePowerRefusal(spellID, powerType, power)
+-- A spell's costs as the API gives them (raw) and as BR reads them
+local function costTexts(spellID)
     local raw = {}
     local list = br.game.C_Spell.GetSpellPowerCost(spellID)
     if type(list) == "table" then
@@ -1229,20 +1326,39 @@ function br.debug.cast:notePowerRefusal(spellID, powerType, power)
     for _, cost in ipairs(br.functions.power:getSpellCosts(spellID)) do
         read[#read + 1] = ("%s of type %s"):format(tostring(plainNumber(cost.amount)), tostring(plainNumber(cost.type)))
     end
+    return type(list) ~= "table" and ("not a table: " .. tostring(list)) or (#raw == 0 and "no costs" or table.concat(raw, "; ")),
+        #read == 0 and "free" or table.concat(read, ", ")
+end
+
+function br.debug.cast:notePowerRefusal(spellID, powerType, power)
+    local api, read = costTexts(spellID)
     castWrite(("NOT ENOUGH POWER %s (%s): power %s of type %s (max %s) | API: %s | BR read: %s | waits until the power is higher"):format(
         printable(br.functions.spell:getName(spellID)), tostring(spellID), tostring(power), tostring(powerType),
-        tostring(plainNumber(br.game.UnitPowerMax("player", powerType))),
-        type(list) ~= "table" and ("not a table: " .. tostring(list)) or (#raw == 0 and "no costs" or table.concat(raw, "; ")),
-        #read == 0 and "free" or table.concat(read, ", ")))
+        tostring(plainNumber(br.game.UnitPowerMax("player", powerType))), api, read))
+end
+
+-- BR takes a Clearcasting discount from the cost the game reports (2026-11-22: Forever gave Energy 0 under it; TBC
+-- Shaman's takes 40% off). Each send keeps the spell's cost read without Clearcasting; a send with Clearcasting up
+-- logs what the API says now next to it, so a client that reports the full cost shows.
+local costWithoutClearcasting = {}
+function br.debug.cast:noteSendCost(spellID, clearcasting)
+    local api, read = costTexts(spellID)
+    if not clearcasting then
+        costWithoutClearcasting[spellID] = read
+        return
+    end
+    castWrite(("CLEARCASTING SEND %s (%s): API now: %s | BR read now: %s | BR read without Clearcasting: %s"):format(
+        printable(br.functions.spell:getName(spellID)), tostring(spellID), api, read,
+        costWithoutClearcasting[spellID] or "not seen yet"))
 end
 
 -- The game refused a BR cast with "You must be behind your target" (2026-10-19, TBC Anniversary: Shred
 -- refused 6 times with the mob at 0.0 yd, both facing each other, while BR's check said behind).
 -- What BR's behind check saw at that moment: how far the player stands off the unit's facing,
 -- the centre and edge distances, and whether the unlocker's facing check decided.
-function br.debug.cast:noteNotBehind(spellID, guid)
-    local unit = guid and br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(guid)
-    if unit == nil then return end
+-- What BR's behind check sees of unit: its verdict, then how far the player stands off the unit's facing, the centre
+-- and edge distances, and whether the unlocker's facing check decided
+local function behindDetail(unit)
     local unitFns = br.functions.unit
     local facing = unitFns:getFacing(unit, "player")
     local angle, centres = unitFns:getFacingAngle(unit, "player")
@@ -1260,16 +1376,55 @@ function br.debug.cast:noteNotBehind(spellID, guid)
     local yourAngle = unitFns:getFacingAngle("player", unit, true)
     local speed = br.game.GetUnitSpeed and br.game.GetUnitSpeed(unit)
     local function degrees(a) return a and ("%d°"):format(plainNumber(a)) or "?" end
-    castWrite(("NOT BEHIND %s → %s: BR's check said %s | its target %s, unit flags %s | you stand %s off its facing (%s), centres %s apart, edge %.1fyd | it moving %s yd/s%s | it is %s off your facing"):format(
-        printable(br.functions.spell:getName(spellID)), unitName(unit),
-        facing == false and "behind" or facing == true and "in front" or "unknown",
+    return facing == false and "behind" or facing == true and "in front" or "unknown",
+        ("its target %s, unit flags %s | you stand %s off its facing (%s), centres %s apart, edge %.1fyd | it moving %s yd/s%s | it is %s off your facing"):format(
         targetsYou and "you" or (victim == nil and "none" or "not you"),
         type(flags) == "number" and ("0x%08X"):format(plainNumber(flags)) or "?",
         degrees(angle), fromTarget and "towards its target" or "as the client has it", centres and ("%.2fyd"):format(plainNumber(centres)) or "?",
         plainNumber(br.functions.range:getEdgeDistance("player", unit) or 0),
         speed and ("%.1f"):format(plainNumber(speed)) or "?",
         clientAngle and (", the client's facing puts you %s off"):format(degrees(clientAngle)) or "",
-        degrees(yourAngle)))
+        degrees(yourAngle))
+end
+
+-- Spells the game has refused with "You must be behind your target": the ones that need you behind (learned from
+-- the game, no list). behindSent: the last send of one at a moving unit, with what BR saw then
+local behindSpells, behindSent = {}, nil
+
+-- A send of a behind-only spell at a moving unit (called from noteSend): kept so the landed or refused line can say
+-- what BR saw at the send. 2026-11-16: every "not behind" refusal was on a walking mob, at 89-149° off its facing
+-- as the client had it; the landed sends on moving mobs give the other side, to find where the server's line is.
+function noteBehindSend(spellID, thisUnit)
+    if not behindSpells[spellID] or (br.game.GetUnitSpeed(thisUnit) or 0) <= 0 then return end
+    local _, detail = behindDetail(thisUnit)
+    behindSent = { spellID = spellID, guid = br.game.UnitGUID(thisUnit), at = br.game.GetTime(), detail = detail }
+end
+
+-- The last behind-only send landed: its at-send line (BEHIND LANDED), for a send within the last 1.5 s
+function br.debug.cast:noteBehindLanded(spellID)
+    local sent = behindSent
+    if not (sent and sent.spellID == spellID and br.game.GetTime() - sent.at <= 1.5) then return end
+    behindSent = nil
+    local unit = br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(sent.guid)
+    castWrite(("BEHIND LANDED %s → %s, at the send (%.2fs before): %s"):format(printable(br.functions.spell:getName(spellID)),
+        unit and unitName(unit) or "?", br.game.GetTime() - sent.at, sent.detail))
+end
+br.engines.cast:onPlayerCast({ "UNIT_SPELLCAST_SUCCEEDED" }, function(_, _, _, spellID) br.debug.cast:noteBehindLanded(spellID) end)
+
+-- The game refused a BR cast with "You must be behind your target" (2026-10-19, TBC Anniversary: Shred
+-- refused 6 times with the mob at 0.0 yd, both facing each other, while BR's check said behind).
+-- What BR's behind check saw at that moment, and at the send when it was a moving unit (noteBehindSend).
+function br.debug.cast:noteNotBehind(spellID, guid)
+    behindSpells[spellID] = true
+    local sent = behindSent
+    behindSent = nil
+    local unit = guid and br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(guid)
+    if unit == nil then return end
+    local verdict, detail = behindDetail(unit)
+    castWrite(("NOT BEHIND %s → %s: BR's check said %s | %s%s"):format(
+        printable(br.functions.spell:getName(spellID)), unitName(unit), verdict, detail,
+        (sent and sent.spellID == spellID and sent.guid == guid)
+            and (" || at the send (%.2fs before): %s"):format(br.game.GetTime() - sent.at, sent.detail) or ""))
 end
 
 -- The game refused a BR cast with "Spell is not ready yet" (2026-10-31, TBC: Searing Totem sent about
@@ -1316,10 +1471,14 @@ local function onCastEvent(event, a, b)
         if printable(b) ~= inProgressText then return end
         local now = br.game.GetTime()
         local casting, remain = currentCast(now)
-        castWrite(("REFUSED (%s): casting %s | BR's last send %s, GCD then %.2fs, window %.2fs | send before that %s"):format(
+        -- no spell of BR's sent in the last second: the refused action is the player's own or an interact
+        -- (2026-11-18: four lines during "Opening" casts read as if BR's send from 30 s before was refused)
+        local notBR = (lastSend == nil or now - lastSend.at > 1) and (" | not a spell BR sent; BR's last interact: "
+            .. (lastInteract and ("%s %.2fs ago"):format(lastInteract.what, now - lastInteract.at) or "none")) or ""
+        castWrite(("REFUSED (%s): casting %s | BR's last send %s, GCD then %.2fs, window %.2fs | send before that %s%s"):format(
             printable(b), casting and ("%s, %.2fs left"):format(casting, remain or -1) or "nothing",
             describeSend(lastSend, now), lastSend and lastSend.gcd or -1, lastSend and lastSend.window or -1,
-            describeSend(previousSend, now)))
+            describeSend(previousSend, now), notBR))
     elseif a == "player" then
         if event == "UNIT_SPELLCAST_DELAYED" then pushbacks = pushbacks + 1 else pushbacks = 0 end
     end
@@ -1378,9 +1537,19 @@ end
 -- left for Abolish Poison, then Cat Form cast again without it): what BR knew of that spell when
 -- something else went out instead. Profile conditions (the poison still there, ...) aren't visible here.
 local leftFormFor -- { spellID, at, form }
-function br.debug.form:noteLeftFormFor(spellID)
+-- formSpellID: the form left, read before the cancel (after it the game already says no form)
+function br.debug.form:noteLeftFormFor(spellID, formSpellID)
     if spellID == nil then return end
-    leftFormFor = { spellID = spellID, at = br.game.GetTime(), form = formName(br.game.GetShapeshiftForm()) }
+    leftFormFor = { spellID = spellID, at = br.game.GetTime(),
+        form = formSpellID and printable(br.functions.spell:getName(formSpellID)) or formName(br.game.GetShapeshiftForm()) }
+end
+
+local function isFormSpell(spellID)
+    for i = 1, br.game.GetNumShapeshiftForms() do
+        local _, _, _, formSpellID = br.game.GetShapeshiftFormInfo(i)
+        if formSpellID == spellID then return true end
+    end
+    return false
 end
 
 -- A form left for a spell, then nothing sent at all (2026-11-07, Forever: Bear Form left for Healing Touch as a
@@ -1413,7 +1582,9 @@ function br.debug.form:watch()
         br.functions.spell:getGlobalCD() or 0))
 end
 
--- Dispatch, just before each send
+-- Dispatch, just before each send. A line only when that send is a form: back into one without the spell it was
+-- left for. Another out-of-form spell first (a second buff, a heal over-the-time behind a heal) is the profile's
+-- order, not a problem (2026-11-18: 12 such lines in 4 hours).
 function br.debug.form:noteSendAfterLeaving(spellID)
     local left = leftFormFor
     if left == nil then return end
@@ -1421,7 +1592,7 @@ function br.debug.form:noteSendAfterLeaving(spellID)
     local spellFns = br.functions.spell
     local name = spellFns:getName(left.spellID)
     local after = br.game.GetTime() - left.at
-    if after > 5 or name == nil or name == spellFns:getName(spellID) then return end
+    if after > 5 or name == nil or name == spellFns:getName(spellID) or not isFormSpell(spellID) then return end
     local usable, noPower = br.game.C_Spell.IsSpellUsable(left.spellID)
     local cd = br.game.C_Spell.GetSpellCooldown and br.game.C_Spell.GetSpellCooldown(left.spellID)
     if type(cd) ~= "table" then cd = nil end
@@ -1450,6 +1621,71 @@ formEvents:SetScript("OnEvent", function(_, _, errorType, message)
     formWrite(("error in %s %.2fs after BR sent %s: type %s, \"%s\" (%s SPELL_FAILED_NOT_SHAPESHIFT \"%s\") | %s"):format(
         formName(form), since, lastSend.name, printable(errorType), text,
         notShapeshiftText ~= nil and text == notShapeshiftText and "is" or "is not", printable(notShapeshiftText), formContext()))
+end)
+
+-- Stealth lost out of combat (2026-11-21: Prowl dropped while travelling with nothing BR sent in the logs): what
+-- was going on, so the cause can be read. In combat it's the opener, so no line.
+local stealthAt
+local stealthEvents = br.game.CreateFrame("Frame")
+stealthEvents:RegisterEvent("UPDATE_STEALTH")
+stealthEvents:SetScript("OnEvent", function()
+    local now = br.game.GetTime()
+    if br.game.IsStealthed() then
+        stealthAt = stealthAt or now
+        return
+    end
+    local since = stealthAt
+    stealthAt = nil
+    if since == nil or br.game.InCombatLockdown() then return end
+    local debuffs = {}
+    for i = 1, 8 do
+        local info = br.game.C_UnitAuras.GetDebuffDataByIndex("player", i)
+        if not info then break end
+        debuffs[#debuffs + 1] = printable(info.name)
+    end
+    -- Enemies near enough to have noticed you (does Forever drop stealth when one does?), nearest first
+    local near = {}
+    pcall(function()
+        local enemies = br.engines.enemiesEngineFunctions:getEnemies("player", 45, true)
+        for i = 1, #enemies do
+            local u = enemies[i]
+            local centre = br.functions.range:getCenterDistance("player", u)
+            if centre then
+                near[#near + 1] = { centre, ("%s lvl %s %.1f yd %s"):format(unitName(u), tostring(plainNumber(br.game.UnitLevel(u))),
+                    centre, br.functions.unit:getFacing(u, "player") and "facing you" or "facing away") }
+            end
+        end
+        table.sort(near, function(x, y) return x[1] < y[1] end)
+        for i = 1, #near do near[i] = i <= 4 and near[i][2] or nil end
+    end)
+    -- Game objects near you (a trap or vent that reveals? 2026-11-21: only happened in one area), nearest first
+    local objects = {}
+    pcall(function()
+        local px, py, pz = br.game.ObjectPosition("player")
+        for i = 1, br.game.GetObjectCount() or 0 do
+            local obj = br.game.GetObjectWithIndex(i)
+            if obj and br.game.ObjectIsGameObject(obj) then
+                local x, y, z = br.game.ObjectPosition(obj)
+                local dist = x and math.sqrt((x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2)
+                if dist and dist <= 30 then
+                    objects[#objects + 1] = { dist, ("%s (%s) %.1f yd"):format(printable(br.game.ObjectName(obj)),
+                        tostring(br.game.ObjectID(obj)), dist) }
+                end
+            end
+        end
+        table.sort(objects, function(x, y) return x[1] < y[1] end)
+        for i = 1, #objects do objects[i] = i <= 5 and objects[i][2] or nil end
+    end)
+    local lastError = br.readers.common.lastError
+    formWrite(("STEALTH LOST out of combat after %.1fs in %s | BR's last send %s, last interact %s | last error \"%s\" %.1fs ago | speed %.1f, swimming %s, falling %s, target %s | your debuffs: %s | %s"):format(
+        now - since, formName(br.game.GetShapeshiftForm()), describeSend(lastSend, now),
+        lastInteract and ("%s %.2fs ago"):format(lastInteract.what, now - lastInteract.at) or "none",
+        printable(lastError.message), now - (lastError.at or 0), plainNumber(br.game.GetUnitSpeed("player") or 0),
+        tostring(br.game.IsSwimming() and true or false), tostring(br.game.IsFalling() and true or false),
+        br.game.UnitExists("target") and printable(br.game.UnitName("target")) or "none",
+        #debuffs > 0 and table.concat(debuffs, ", ") or "none", healthState("player"))
+        .. " | enemies within 45 yd: " .. (#near > 0 and table.concat(near, "; ") or "none")
+        .. " | objects within 30 yd: " .. (#objects > 0 and table.concat(objects, "; ") or "none"))
 end)
 
 ----------------------------------------------------------------------------------------------------

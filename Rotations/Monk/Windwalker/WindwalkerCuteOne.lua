@@ -135,11 +135,6 @@ local chi
 local energy
 -- Profile Specific Locals
 local actionList = {}
-local var = {}
-var.haltProfile = false
-var.profileStop = false
-var.grappleWeaponBlacklist = {} -- Stores NPC IDs that don't have weapons
-var.lastGrappleTarget = nil
 
 -- * Get Buff Unit Option (Generic for all buffs)
 local getBuffUnitOption = function(option, buffObject)
@@ -437,7 +432,7 @@ actionList.Defensive = function()
             local shouldCast = false
 
             if ui.value("Healing Sphere - Target") == 1 then
-                -- Self only
+                -- * Self only
                 if unit.hp() <= ui.value("Healing Sphere") or (not unit.inCombat() and unit.hp() < 80) then
                     healTarget = "player"
                     shouldCast = true
@@ -447,7 +442,7 @@ actionList.Defensive = function()
                 local lowestUnit = "player"
                 local lowestHP = unit.hp()
 
-                -- Check party/raid members
+                -- * Check party/raid members
                 if #units.friends > 1 then
                     for i = 1, #units.friends do
                         local friendUnit = units.friends[i].unit
@@ -477,7 +472,8 @@ end -- End Action List - Defensive
 
 -- Action List - Cooldowns
 actionList.Cooldowns = function()
-    -- Trinket - Non-Specific
+    -- * Trinket
+    -- Non-Specific
     if unit.exists(units.dyn5) and unit.distance(units.dyn5) < 5 then
         module.BasicTrinkets()
     end
@@ -700,7 +696,7 @@ end -- End Action List - PreCombat
 
 -- Action List - Combat
 actionList.Combat = function()
-    -- Check for combat
+    -- * Check for combat
     if unit.valid("target") and cd.global.remain() == 0 then
         if unit.exists(units.dyn40) and unit.distance(units.dyn40) < 40 and not buff.spinningCraneKick.exists() then
             -- * Touch of Death
@@ -845,6 +841,14 @@ local function checkGrappleError()
 end
 
 local function runRotation()
+    -- * Initialize: the defaults the profile keeps in var (emptied each time the profile loads)
+    if not var.initialized then
+        var.haltProfile = false
+        var.profileStop = false
+        var.grappleWeaponBlacklist = {} -- Stores NPC IDs that don't have weapons
+        var.lastGrappleTarget = nil
+        var.initialized = true
+    end
     ---------------------
     --- Define Locals ---
     ---------------------

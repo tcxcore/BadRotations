@@ -50,6 +50,8 @@ local castIntentLocks = {} -- Tracks cast intent to prevent multiple cast.able()
 --            most 10 sec). Learned from the game rather than refusing cast-time spells on the move,
 --            since some clients and buffs allow those (2026-10-28: the racial module's Gift of the Naaru
 --            sent every 0.2 s while the player ran, 6 refusals in a second).
+--   outdoors - "Can only use outside": this spell, 5 sec. The client can say you're outdoors where the server
+--            doesn't (2026-11-21: Travel Form sent 16 times through buildings, one refusal a second).
 --   lowlevel - "Target is too low level": this spell (your rank of it) on this unit, until the unit's level changes
 --            (at most 10 min). Forever drops a spell's old ranks once the next is learned, so there's no lower rank to
 --            cast instead (2026-11-14: Mark of the Wild sent 3 times in 3 s at a low-level Warlock, each refused).
@@ -57,13 +59,30 @@ local castIntentLocks = {} -- Tracks cast intent to prevent multiple cast.able()
 --            the refusal (at most 30 sec; 2 sec when the power can't be read). Kept apart (powerRefusals below), by
 --            power not time. The game knows the cost when BR's read of it is wrong (2026-11-15 17:26, Forever: Cat
 --            Form sent 132 times in 50 s on 21-64 mana, 129 refused "Not enough mana").
+--   stunned - "Can't do that while stunned": every spell for STUN_HOLD (kept apart, stunRefusedAt below), except one
+--            that breaks a stun (combat:canRegainControl). The game's loss-of-control data, which BR's HARD_CC gate
+--            reads, doesn't show every stun (2026-12-05, Forever: two stuns in a Deadwood pull, 84 of 105 sends refused,
+--            Regrowth, Rejuvenation and Cat Form every 0.2 s), so the refusal stands in for it.
+--   immune - (kept apart, immuneTo below: it doesn't run out, and the "nothing refused lately" shortcut must
+--            keep holding) the combat log said "IMMUNE" to a spell of yours (cast:noteImmune, from Readers/combatlog; not an
+--            error message): this spell on that kind of mob (its NPC ID) until the UI reloads; on a unit without
+--            an NPC ID (a player) that unit only, 10 sec. A mob's passing immunity (a shield, a phase) isn't this
+--            memory's business: such a unit is kept out of targeting while it lasts (br.lists.noTouchUnits), so
+--            add it there. (2026-11-18: Faerie Fire sent at every Elemental Slave, each one immune.)
 -- ─────────────────────────────────────────────────────────────────────────────
-local REJECT_DURATION = { aura = 30, los = 1.0, facing = 0.5, behind = 3.0, range = 0.5, cancelled = 3.0, moving = 10, lowlevel = 600 }
+local REJECT_DURATION = { aura = 30, los = 1.0, facing = 0.5, behind = 3.0, range = 0.5, cancelled = 3.0, moving = 10, outdoors = 5, lowlevel = 600 }
 local UNIT_WIDE_REJECT = { los = true, facing = true, behind = true }
 -- Only attribute an error to BR's last cast if that cast was this recent; older
 -- errors most likely came from the player's own button presses.
 local REJECT_ATTRIBUTION_WINDOW = 1.0
 local rejections = {}
+-- When the game last said the player is stunned; every spell waits STUN_HOLD after it, then is tried again (how long the
+-- stun lasts can't be read: the data that would say is what missed it)
+local STUN_HOLD = 1.0
+local stunRefusedAt = nil
+local behindAtRefusal = {} -- unit GUID -> what decided the refusal
+local targetAtCancel = {} -- rejection key -> the player's target GUID then, or false for a cast on the player
+local levelAtRefusal = {} -- "lowlevel" rejection key -> the unit's level at the refusal
 
 local function rejectionKey(kind, spellID, guid)
 	if not guid then return nil end
@@ -73,11 +92,56 @@ local function rejectionKey(kind, spellID, guid)
 	return kind .. ":" .. name .. ":" .. guid
 end
 
+local immuneTo = {} -- ["<spell name>:npc<ID>" or "<spell name>:<GUID>"] = until when (math.huge for a kind of mob)
+
+-- The immuneTo key for spellID on a unit, and whether it names the unit's kind (an NPC ID) rather than the unit
+local function immuneKey(spellID, thisUnit, guid)
+	local name = spellID and br.functions.spell:getName(spellID)
+	if not (name and thisUnit and guid) then return nil end
+	local npcID = br.functions.unit:GetObjectID(thisUnit)
+	local byKind = npcID ~= nil and npcID ~= 0
+	return name .. ":" .. (byKind and ("npc" .. npcID) or guid), byKind
+end
+
+--- The combat log said the unit with this GUID is immune to your spellID (Readers/combatlog).
+function cast:noteImmune(spellID, guid)
+	local misc = br.functions.misc
+	if spellID == nil or guid == nil or not (misc:canUseValue(spellID) and misc:canUseValue(guid)) then return end
+	local key, byKind = immuneKey(spellID, br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(guid), guid)
+	if not key then return end
+	local now = br.game.GetTime()
+	local fresh = not (immuneTo[key] and now < immuneTo[key])
+	immuneTo[key] = byKind and math.huge or now + 10
+	if fresh and br.debug.cast and br.debug.cast.noteImmune then br.debug.cast:noteImmune(spellID, guid, byKind) end
+end
+
+--- True when the combat log has said thisUnit (its kind of mob) is immune to spellID.
+function cast:isImmune(spellID, thisUnit)
+	if next(immuneTo) == nil or thisUnit == nil then return false end
+	local key = immuneKey(spellID, thisUnit, br.game.UnitGUID(thisUnit))
+	local expires = key and immuneTo[key]
+	if not expires then return false end
+	if br.game.GetTime() < expires then return true end
+	immuneTo[key] = nil
+	return false
+end
+
 -- Record that the game refused spellID on the unit with this GUID (for duration seconds, or the
 -- usual time for this kind of refusal).
 function cast:setRejected(kind, spellID, guid, duration)
 	local key = rejectionKey(kind, spellID, guid)
-	if key then rejections[key] = br.game.GetTime() + (duration or REJECT_DURATION[kind] or 0.5) end
+	if not key then return end
+	local now = br.game.GetTime()
+	-- Expired ones go here (refusals are rare): isRejected only clears a unit it's asked about again, so every
+	-- unit refused and then killed stayed, and its "nothing refused" shortcut never held again
+	for k, expires in pairs(rejections) do
+		if expires <= now and k ~= key then -- (the one being set: its side tables may be filled already)
+			rejections[k], targetAtCancel[k], levelAtRefusal[k] = nil, nil, nil
+			local behindGUID = k:match("^behind:(.+)$")
+			if behindGUID then behindAtRefusal[behindGUID] = nil end
+		end
+	end
+	rejections[key] = now + (duration or REJECT_DURATION[kind] or 0.5)
 end
 
 -- "A more powerful spell is already active": how long that aura has left on the unit (found by the
@@ -98,9 +162,14 @@ end
 -- "Not behind" holds only while the things that decide it stay as they were at the refusal: where
 -- you and the unit stand and face, who it targets, and its unit flags (a stun or a fear). Moving
 -- half a yard or turning 10 degrees, on either side, asks the behind check again, so stepping
--- behind the unit right after a refusal doesn't wait out the block.
+-- behind the unit right after a refusal doesn't wait out the block. Not within a round trip of the
+-- refusal, though: running in at Prowl speed moves half a yard every tick, and Ravage went out three
+-- times in 0.3 s onto a walking mob (2026-11-16), each refused.
 local BEHIND_MOVE, BEHIND_TURN = 0.5, math.rad(10)
-local behindAtRefusal = {} -- unit GUID -> what decided the refusal
+-- Refused while BR's own check still says you are behind: the unit's facing as BR reads it isn't what the server
+-- goes by, so nothing BR sees can end the hold early, and it lasts this long. 2026-11-16: Ravage refused on standing
+-- mobs with you 107-178 degrees off their facing (a Giant Yeti six times in 3.4 s, each step releasing the hold).
+local BEHIND_MISTRUST = 10
 
 local function behindState(thisUnit)
 	local unitFns = br.functions.unit
@@ -112,6 +181,7 @@ local function behindState(thisUnit)
 		ux = ux or 0, uy = uy or 0, uf = unitFns:GetObjectFacing(thisUnit) or 0,
 		victim = victim and br.game.UnitGUID(victim),
 		flags = br.game.UnitFlags and br.game.UnitFlags(thisUnit),
+		at = br.game.GetTime(),
 	}
 end
 
@@ -122,7 +192,8 @@ end
 
 local function behindChanged(guid, thisUnit)
 	local was = behindAtRefusal[guid]
-	if was == nil then return false end
+	if was == nil or was.mistrusted then return false end
+	if br.game.GetTime() - was.at < br.functions.misc:getRoundTripHold() then return false end
 	local now = behindState(thisUnit)
 	return (now.px - was.px) ^ 2 + (now.py - was.py) ^ 2 >= BEHIND_MOVE ^ 2
 		or (now.ux - was.ux) ^ 2 + (now.uy - was.uy) ^ 2 >= BEHIND_MOVE ^ 2
@@ -134,12 +205,18 @@ end
 -- the player (a heal on yourself) isn't about the target: only combat ends it early (2026-11-11 20:17: looting a
 -- corpse targets it, so each loot released the after-fight Healing Touch the loot had just interrupted, and it went
 -- out three times for one heal).
-local targetAtCancel = {} -- rejection key -> the player's target GUID then, or false for a cast on the player
-local levelAtRefusal = {} -- "lowlevel" rejection key -> the unit's level at the refusal
 local function cancelReleased(key)
 	if br.game.UnitAffectingCombat("player") then return true end
 	local was = targetAtCancel[key]
 	return was ~= false and br.game.UnitGUID("target") ~= was
+end
+
+--- True for STUN_HOLD after the game said the player is stunned, unless spellID breaks a stun.
+-- if br.engines.cast:isStunRefused(spellID) then return false end
+function cast:isStunRefused(spellID)
+	if stunRefusedAt == nil or br.game.GetTime() - stunRefusedAt >= STUN_HOLD then return false end
+	local combat = br.functions.combat
+	return not (spellID ~= nil and combat and combat.canRegainControl and combat:canRegainControl(spellID, "STUN"))
 end
 
 -- True while a recent cast of spellID on thisUnit was refused for this reason.
@@ -175,6 +252,16 @@ function cast:noteInterrupted(spellID)
 	cast:setRejected("cancelled", spellID, lastSend.guid)
 	local key = rejectionKey("cancelled", spellID, lastSend.guid)
 	if key then targetAtCancel[key] = lastSend.unit ~= "player" and br.game.UnitGUID("target") end
+end
+
+--- True while the game's "You must be behind your target" on thisUnit holds although BR's own check says you are
+--- behind it: BR can't tell where behind is for this unit, so waiting to get there is pointless.
+-- if br.engines.cast:isBehindMistrusted("target") then -- open from the front
+function cast:isBehindMistrusted(thisUnit)
+	if next(behindAtRefusal) == nil then return false end
+	local guid = br.game.UnitGUID(thisUnit)
+	local was = guid and br.functions.misc:canUseValue(guid) and behindAtRefusal[guid]
+	return was ~= nil and was ~= false and was.mistrusted == true and cast:isRejected("behind", nil, thisUnit)
 end
 
 -- True while a stronger aura on the unit refused this spell (Buff.lua's refresh checks it).
@@ -234,6 +321,7 @@ E.sentToUnit = {} -- spell ID -> the unit BR last sent it at, as asked (for a GU
 E.lastBotActionAt = nil
 -- spell name -> when BR last sent it: a pre-cast's SENT comes at the queue's handover, maybe as another rank's ID
 local sentNameAt = {}
+local sentNameID = {} -- spell name -> the ID BR last sent it as (the rank that went out)
 
 -- How long after BR sent a spell what the game says about it is still about BR's send (cast:isBotSend), by what
 -- the game says: its UNIT_SPELLCAST_SENT (fired during the call, or at a pre-cast's handover), or a refusal (a
@@ -254,7 +342,7 @@ function E.noteBotAction(spellID)
 	if spellID ~= nil then
 		E.sentAt[spellID] = now
 		local name = br.functions.spell:getName(spellID)
-		if name ~= nil then sentNameAt[name] = now end
+		if name ~= nil then sentNameAt[name], sentNameID[name] = now, spellID end
 	end
 end
 
@@ -276,6 +364,64 @@ function E.isBotSend(spellID, window)
 	local name = br.functions.spell:getName(spellID)
 	sentAt = name ~= nil and sentNameAt[name] or nil
 	return sentAt ~= nil and now - sentAt <= span
+end
+
+--- Debuffs that didn't take. Debuff.lua's refresh asks for a debuff of yours whenever it isn't on the unit; on a unit
+--- it can't show on (immune, another player's stronger effect, the debuff limit) that is every time there is power
+--- for it. BR's own cast of the same name that went off and left no debuff on the unit it was sent at (or, sent at
+--- yourself or at no unit, on a unit asked about) counts a miss for that unit; the debuff seen there clears the
+--- count. One or two misses are dodges, parries and resists, recast at once. From DEBUFF_MISSES in a row the debuff
+--- isn't asked for on that unit until DEBUFF_HOLD after the last such cast; then it is tried once more. Only a
+--- debuff named as its spell (Rake, Moonfire, Demoralizing Roar) is followed: no list says which spell puts which
+--- debuff on.
+local DEBUFF_SETTLE, DEBUFF_MISSES, DEBUFF_HOLD = 0.6, 3, 30
+local untaken = {} -- debuff spell ID -> { [unit GUID] = { misses, castAt } }
+local untakenSweepAt = 0
+
+--- Debuff.lua's refresh: whether your debuff debuffID is worth asking for on thisUnit; present says it is there now.
+-- if not br.engines.cast:debuffTakes(thisUnit, debuffID, remain > 0) then return false end
+function cast:debuffTakes(thisUnit, debuffID, present)
+	local byUnit = untaken[debuffID]
+	if present and byUnit == nil then return true end -- nearly every ask: nothing kept for this debuff
+	local misc = br.functions.misc
+	local guid = br.game.UnitGUID(thisUnit)
+	if guid == nil or not misc:canUseValue(guid) then return true end
+	if present then
+		byUnit[guid] = nil
+		return true
+	end
+	local name = br.functions.spell:getName(debuffID)
+	local sentID = name and sentNameID[name]
+	if sentID == nil then return true end
+	local now = br.game.GetTime()
+	local entry = byUnit and byUnit[guid]
+	-- BR's latest send of it that went off (the success follows the send), and has had time to show
+	local sentAt, castAt, sentTo = E.sentAt[sentID], cast:getLastCastTime(sentID), E.sentTo[sentID]
+	local wentOff = sentAt ~= nil and castAt >= sentAt and castAt - sentAt <= E.BOT_WINDOWS.refused
+	local aimedHere = sentTo == nil or (misc:canUseValue(sentTo) and (sentTo == guid or sentTo == br.game.UnitGUID("player")))
+	if wentOff and aimedHere and now - castAt >= DEBUFF_SETTLE and (entry == nil or entry.castAt ~= castAt) then
+		if byUnit == nil then
+			byUnit = {}
+			untaken[debuffID] = byUnit
+		end
+		entry = entry or { misses = 0 }
+		byUnit[guid] = entry
+		entry.misses, entry.castAt = entry.misses + 1, castAt
+		if entry.misses >= DEBUFF_MISSES and br.debug.cast and br.debug.cast.noteUntaken then
+			pcall(br.debug.cast.noteUntaken, br.debug.cast, thisUnit, name, entry.misses, DEBUFF_HOLD)
+		end
+		-- units long gone go here (a miss is rare), so a debuff with nothing kept is back on the short path
+		if now >= untakenSweepAt then
+			untakenSweepAt = now + DEBUFF_HOLD
+			for id, units in pairs(untaken) do
+				for unitGUID, kept in pairs(units) do
+					if now - kept.castAt > 2 * DEBUFF_HOLD then units[unitGUID] = nil end
+				end
+				if next(units) == nil then untaken[id] = nil end
+			end
+		end
+	end
+	return not (entry ~= nil and entry.misses >= DEBUFF_MISSES and now - entry.castAt < DEBUFF_HOLD)
 end
 
 -- BR's last send with a cast time, and when: "Can't do that while moving" is about that one, not the
@@ -339,6 +485,8 @@ local function rejectionKindForError(message)
 	end
 	if message == errorText("SPELL_FAILED_NOT_BEHIND", "You must be behind your target.") then return "behind" end
 	if message == errorText("SPELL_FAILED_MOVING", "Can't do that while moving") then return "moving" end
+	if message == errorText("SPELL_FAILED_ONLY_OUTDOORS", "Can only use outside") then return "outdoors" end
+	if message == errorText("SPELL_FAILED_STUNNED", "Can't do that while stunned") then return "stunned" end
 	if message == errorText("SPELL_FAILED_LOWLEVEL", "Target is too low level") then return "lowlevel" end
 	if message == errorText("SPELL_FAILED_OUT_OF_RANGE", "Out of range.")
 		or message == errorText("ERR_OUT_OF_RANGE", "Out of range.")
@@ -432,13 +580,15 @@ function E.expectedRefusal(message, castGUID)
 	if kind == "behind" then return "not behind; BR uses attacks that work from the front meanwhile", mismatch end
 	if kind == "range" then return "out of range", mismatch end
 	if kind == "moving" then return "cast while moving; BR waits until you stop" end
+	if kind == "stunned" then return "stunned; BR holds its casts for a second (Logs\\Cast.log STUNNED has your debuffs)" end
 	-- The target died while the spell was on its way (2026-10-31: Earth Shock at a fleeing sprite)
 	if message == errorText("SPELL_FAILED_TARGETS_DEAD", "Your target is dead") then return "the target died" end
 	if message == errorText("SPELL_FAILED_INTERRUPTED", "Interrupted") then
 		-- An on-next-swing attack is dropped when the target dies or changes, or auto attack stops
 		local unit = castGUID and br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(castGUID)
 		if unit == nil or br.functions.unit:GetUnitIsDeadOrGhost(unit) then return "the target died" end
-		if br.game.UnitGUID("target") ~= castGUID then return "the target changed" end
+		-- A spell cast on yourself (War Stomp) never matches your target, so only another unit's cast can say this
+		if castGUID ~= br.game.UnitGUID("player") and br.game.UnitGUID("target") ~= castGUID then return "the target changed" end
 		return "interrupted by movement or the fight"
 	end
 	return nil
@@ -473,17 +623,12 @@ function cast:handleCastError(message)
 			if not report then return end
 			local spellName = tostring(br.functions.spell:getName(spellID))
 			if not mine then
-				-- No send for it: not a key press, the game cast it by itself (2026-11-14: Track Humanoids after
-				-- every Cat Form). Still shown until the logs confirm a refused key press always has a send.
+				-- No send for it: neither BR's nor a key press (those have one), the game cast it by itself, as
+				-- Track Humanoids after every Cat Form, and nothing comes of it: not reported
 				local sentAt = cast:getLastSentTime(spellID)
-				local pressed = sentAt ~= nil and errorAt - sentAt <= 1
-				local brSpell = tostring(br.functions.spell:getName(lastSend.spellID))
-				if not pressed then
-					return br.log:systemDebug("[GAME CAST?] " .. spellName .. " — game said: " .. message
-						.. " (no send for it, so not BR's and likely not your key press; BR had just sent " .. brSpell .. ")")
-				end
+				if not (sentAt ~= nil and errorAt - sentAt <= 1) then return end
 				return br.log:systemDebug("[YOUR CAST] " .. spellName .. " — game said: " .. message
-					.. " (BR had just sent " .. brSpell .. ")")
+					.. " (BR had just sent " .. tostring(br.functions.spell:getName(lastSend.spellID)) .. ")")
 			end
 			local expected, mismatch = E.expectedRefusal(message, lastCastGUID)
 			local kind = expected == nil and "problem" or mismatch and "mismatch" or "expected"
@@ -510,10 +655,24 @@ function cast:handleCastError(message)
 	end
 	local kind = rejectionKindForError(message)
 	if not kind then return end
+	-- Stunned is about the player, whoever's key press it was
+	if kind == "stunned" then
+		local now = br.game.GetTime()
+		local fresh = stunRefusedAt == nil or now - stunRefusedAt > 2 * STUN_HOLD
+		stunRefusedAt = now
+		if fresh and br.debug.cast and br.debug.cast.noteStunned then pcall(br.debug.cast.noteStunned, br.debug.cast) end
+		if lastSend.spellID then
+			if E.castTimers then E.castTimers[lastSend.spellID] = nil end
+			castIntentLocks[lastSend.spellID] = nil
+		end
+		return
+	end
 	-- A cast on yourself can't be out of sight, facing the wrong way or out of range: never mark the player (the
 	-- error is your own key press: 2026-11-11, your Feral Charge's "Out of range" marked BR's Prowl on you)
 	if (UNIT_WIDE_REJECT[kind] or kind == "range") and lastSend.guid == br.game.UnitGUID("player") then return end
-	if kind ~= "aura" and (br.game.GetTime() - lastSend.at) > REJECT_ATTRIBUTION_WINDOW then return end
+	-- An error long after BR's send is about something else: your own key press (a lower-rank buff on a friend a
+	-- minute later marked BR's last Rejuvenation as bounced)
+	if (br.game.GetTime() - lastSend.at) > REJECT_ATTRIBUTION_WINDOW then return end
 	local duration
 	if kind == "aura" then
 		local remaining = strongerAuraRemaining(lastSend.spellID, lastSend.guid)
@@ -523,7 +682,12 @@ function cast:handleCastError(message)
 	if kind == "behind" then
 		br.debug.cast:noteNotBehind(lastSend.spellID, lastSend.guid)
 		local refusedUnit = br.game.GetObjectWithGUID and br.game.GetObjectWithGUID(lastSend.guid)
-		behindAtRefusal[lastSend.guid] = refusedUnit and behindState(refusedUnit) or nil
+		local state = refusedUnit and behindState(refusedUnit) or nil
+		if state and br.functions.unit:getFacing(refusedUnit, "player") == false then
+			state.mistrusted = true
+			duration = BEHIND_MISTRUST
+		end
+		behindAtRefusal[lastSend.guid] = state
 	end
 	-- Moving is about the player, not the unit: that spell waits on every unit. It's about BR's last send with a
 	-- cast time (an instant can go out on the move), when there was one just now.
@@ -532,6 +696,8 @@ function cast:handleCastError(message)
 		if E.lastTimedSend ~= nil and (br.game.GetTime() - E.lastTimedSendAt) <= REJECT_ATTRIBUTION_WINDOW then
 			refused = E.lastTimedSend
 		end
+		cast:setRejected(kind, refused, br.game.UnitGUID("player"), duration)
+	elseif kind == "outdoors" then
 		cast:setRejected(kind, refused, br.game.UnitGUID("player"), duration)
 	elseif kind == "lowlevel" then
 		-- A lower rank is tried next (spell:rankForUnit); only with none left is the spell left on that unit
@@ -677,6 +843,7 @@ end
 -- swing with "Not enough rage". Like a player keeping a tally, each send records its costs here
 -- and the usability gate requires current power minus what's promised to cover the next spell.
 -- ─────────────────────────────────────────────────────────────────────────────
+
 E.promised = {} -- { spellID, type, amount, untilTime, swing, castKey, after, hold, send }
 local promiseSends = 0 -- numbers each send's promises, so a failed send drops all of its costs together
 
@@ -1017,7 +1184,7 @@ function E.verifyCastStarted(spellID, snapshot, expectedSpellName)
 	expectedSpellName = expectedSpellName or br.functions.spell:getName(spellID)
 	local gcdAfter = br.functions.spell:getGlobalCD()
 	local castNameAfter, _, _, _, _, _, _, _, castSpellIdAfter = br.game.UnitCastingInfo("player")
-	local channelNameAfter, _, _, _, _, _, _, _, channelSpellIdAfter = br.game.UnitChannelInfo("player")
+	local channelNameAfter, _, _, _, _, _, _, channelSpellIdAfter = br.game.UnitChannelInfo("player") -- its 8th value
 	local castingAfter = castNameAfter ~= nil
 	local channelingAfter = channelNameAfter ~= nil
 	local spellCdAfter = (br.functions.spell and br.functions.spell.getSpellCD) and (br.functions.spell:getSpellCD(spellID) or 0) or 0

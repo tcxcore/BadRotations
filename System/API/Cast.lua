@@ -78,7 +78,8 @@ end
 
 -- br.api.build.cast runs once per spell in the spell list. Per-spell functions (cast.<spell>, cast.able.<spell>,
 -- ...) are made every time; generic ones (cast.id, cast.name, cast.form, ...) only the first time.
-br.api.build.cast = function(api, spell, id)
+br.api.build.cast = function(api, spell, id, ranks)
+    ranks = ranks or id -- a ranked spell's rank IDs (its best rank is id)
     local cast = api.cast
     if cast.able == nil then cast.able = {} end
     if cast.active == nil then cast.active = {} end
@@ -113,7 +114,8 @@ br.api.build.cast = function(api, spell, id)
     -- @function cast.able.id
     -- @number spellID The ID of the spell to check.
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -132,7 +134,8 @@ br.api.build.cast = function(api, spell, id)
     -- @function cast.able.name
     -- @string spellName The Name of the spell to check.
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -152,7 +155,8 @@ br.api.build.cast = function(api, spell, id)
     -- The function name is dynamically generated based on the spell name.
     -- @function cast.able.<spell>
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -168,8 +172,8 @@ br.api.build.cast = function(api, spell, id)
         end,
         function(rank, thisUnit, castType, minUnits, effectRng, predict, predictPad, enemies)
             return br.engines.cast:createCastFunction(thisUnit, castType, minUnits, effectRng,
-                br.functions.spell:getSpellRank(id, rank), spell, predict, predictPad, enemies, true)
-        end, id)
+                br.functions.spell:getSpellRank(ranks, rank), spell, predict, predictPad, enemies, true)
+        end, ranks)
 
     --- Checks if the spell is the one currently being cast.
     -- @function cast.active.<spell>
@@ -269,7 +273,8 @@ br.api.build.cast = function(api, spell, id)
     -- @function cast.id
     -- @number spellID The ID of the spell to cast.
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -352,14 +357,15 @@ br.api.build.cast = function(api, spell, id)
     -- end
     cast.maxRank[spell] = function()
         if not br.client.rules.hasSpellRanks then return 1 end
-        return br.functions.spell:getKnownRank(id)
+        return br.functions.spell:getKnownRank(ranks)
     end
 
     --- Cast a spell by its Name based on various parameters.
     -- @function cast.name
     -- @string spellName The name of the spell to cast.
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -391,6 +397,15 @@ br.api.build.cast = function(api, spell, id)
     -- won't be up in time, or it can't be cast for about two GCDs. A step whose condition is false
     -- is passed over. The opener resets out of combat without a target, or on a new target.
     -- @function cast.opener.<spell>
+    -- @string thisUnit The target unit for the spell (as cast.<spell>).
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
+    -- @number minUnits Minimum number of units needed to be hit by AoE spell.
+    -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
+    -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
+    -- rect: its full width in yards.
+    -- @bool predictPad Pads the prediction cast time. 'predict' must be true.
+    -- @tab enemies A table of enemy units that the spell should be cast on.
     -- @treturn boolean
     -- @usage
     -- if not debuff.rake.exists("target") then
@@ -415,7 +430,7 @@ br.api.build.cast = function(api, spell, id)
         function(rank, thisUnit, castType, minUnits, effectRng, predict, predictPad, enemies)
             return br.engines.cast:openerStep(spell, id, cast[spell].rank(rank), thisUnit, castType, minUnits, effectRng,
                 predict, predictPad, enemies)
-        end, id)
+        end, ranks)
 
     --- Checks if specified power requirements are not met.
     -- @function cast.pool.<spell>
@@ -464,7 +479,8 @@ br.api.build.cast = function(api, spell, id)
     -- For example, for a spell named "thisSpell", the function would be `cast.thisSpell()`.
     -- @function cast.<spell>
     -- @string thisUnit The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters like "best", "playerGround", etc.
-    -- @string castType Defines the type of AoE or special cast conditions.
+    -- @tparam string|number castType Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
+    -- the spot's X, with its Y in minUnits).
     -- @number minUnits Minimum number of units needed to be hit by AoE spell.
     -- @number effectRng The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
     -- @tparam boolean|number predict ground: true to predict enemy movement. cone: its angle in degrees;
@@ -487,8 +503,8 @@ br.api.build.cast = function(api, spell, id)
         end,
         function(rank, thisUnit, castType, minUnits, effectRng, predict, predictPad, enemies)
             return br.engines.cast:createCastFunction(thisUnit, castType, minUnits, effectRng,
-                br.functions.spell:getSpellRank(id, rank), spell, predict, predictPad, enemies)
-        end, id)
+                br.functions.spell:getSpellRank(ranks, rank), spell, predict, predictPad, enemies)
+        end, ranks)
 
     --- Gets the cast time of player's spell. If the spell has no cast time, it returns the global cooldown.
     -- @function cast.time.<spell>

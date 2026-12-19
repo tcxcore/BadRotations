@@ -31,8 +31,7 @@ function br.ui:createConfigWindow()
         br.ui:checkbox(section, "Overlay Messages", { tip = "Check to enable chat overlay messages." })
         br.ui:spinner(section, "Notify Not Unlocked", { value = 10, min = 5, max = 60,
             tip = "Will alert you at the set interval when Unlocker is not attached." })
-        br.ui:checkbox(section, "Reset Options", { tip = "|cffFF0000 WARNING!|cffFFFFFF Checking this will reset setting on reload!" })
-        br.ui:checkbox(section, "Reset Saved Profiles", { tip = "|cffFF0000 WARNING!|cffFFFFFF Checking this will reset saved profiles on reload!" })
+        br.ui:checkbox(section, "Reset Options", { tip = "|cffFF0000 WARNING!|cffFFFFFF Checking this resets this character's Bot and Base Options on reload (the rotation profile's settings are shared with your other characters and kept)." })
     end
 
     local function callEnemiesEngine()
@@ -48,9 +47,7 @@ function br.ui:createConfigWindow()
             tip = "Interrupt target settings." })
         br.ui:dropdown(section, "Interrupt Mark", { choices = { "|cffffff00Star", "|cffffa500Circle", "|cff800080Diamond", "|cff008000Triangle", "Moon", "|cff0000ffSquare", "|cffff0000Cross", "Skull" }, value = "Skull", checkbox = false,
             tip = "Mark to interrupt if Marked is selected in Interrupt Target." })
-        br.ui:checkbox(section, "Only Known Units", { tip = "Check this to interrupt only on known units using whitelist." })
         -- br.ui:createCheckbox(section, "Crowd Control", "Check to use crowd controls on select units/buffs.")
-        br.ui:checkbox(section, "Enrages Handler", { tip = "Check this to allow Enrages Handler." })
         expansionOptions("Enemies Engine")
     end
 
@@ -116,7 +113,7 @@ function br.ui:createConfigWindow()
     local function callHealingEngine()
         -- Healing Engine
         section = br.ui:section("Healing Engine", { window = br.ui.window.config })
-        br.ui:checkbox(section, "HE Active", { tip = "Uncheck to disable Healing Engine.\nCan improves FPS if you dont rely on Healing Engine." })
+        br.ui:checkbox(section, "HE Active", { tip = "Unticked, the group is read once a second instead of every tick.\nCan improve FPS if you don't rely on the Healing Engine." })
         --br.ui:createCheckbox(section, "Handle Sorting in Healing Engine", "Uncheck this to handle sorting at the profile level if dev has made special sorting")
         --br.ui:createDropdownWithout(section, "Sort Health By", { "Percent HP","Absolute HP"}, 1, "Sort HP by Percent or Absolute")
         br.ui:checkbox(section, "Heal Pets", { tip = "Check this to Heal Pets." })
@@ -129,8 +126,6 @@ function br.ui:createConfigWindow()
         --br.ui:createSpinner(section, "Prioritize Debuff", 3, 0, 100, 1, "Check this to give debuffed targets more priority")
         br.ui:checkbox(section, "Ignore Absorbs", { tip = "Check this if you want to ignore absorb shields. If checked, it will add shieldBuffValue/4 to hp. May end up as overheals, disable to save mana." })
         br.ui:checkbox(section, "Incoming Heals", { tip = "If checked, it will add incoming health from other healers to hp. Check this if you want to prevent overhealing units." })
-        br.ui:spinner(section, "Overhealing Cancel", { value = 95,
-            tip = "Set Desired Threshold at which you want to prevent your own casts. CURRENTLY NOT IMPLEMENTED!" })
         br.ui:spinner(section, "Dispel delay", { value = 1.5, min = 0.5, max = 5, step = 0.1,
             tip = "Set desired dispel delay in seconds of debuff duration.\n|cffFF0000Will randomise around the value you set." })
         br.ui:checkbox(section, "Healer Line of Sight Indicator", { tip = "Draws a line to healers. Green In Line of Sight / Red Not In Line of Sight" })
@@ -215,8 +210,11 @@ function br.ui:createConfigWindow()
         section = br.ui:section("Debug Options", { window = br.ui.window.config })
         br.ui:checkbox(section, "Write Log Files", { checked = true,
             tip = "Keeps a record of what BadRotations did in BadRotations\\Logs, so a problem can be looked into later. The files stay on this computer: nothing is sent anywhere. Players' names are left out (see Logs\\README.md). Untick to write no log files." })
-        br.ui.rotationLog = br.ui:checkbox(section, "Rotation Log", { tip = "Shows what the rotation cast, from where in the profile, and what the game answered (also in Rotation.log).",
+        local rotationLog = br.ui:checkbox(section, "Rotation Log", { tip = "Shows what the rotation cast, from where in the profile, and what the game answered (also in Rotation.log).",
             onChange = function(checked) br.ui:showRotationLog(checked) end })
+        -- the real checkbox only: the frameless pass that registers options (br.ui.recording) hands out a stand-in,
+        -- and closing the Rotation Log window then unticked that, not the box on the page
+        if not br.ui.recording then br.ui.rotationLog = rotationLog end
         br.ui:dropdown(section, "Addon Debug Messages", { choices = { "System Only", "Profile Only", "All" }, value = "All", checked = true,
             tip = "Debug lines in chat, and whose: your profile's (ui.debug, \"Casting ...\"), BR's (the Debug Level's), or all. Untick for none." })
         br.ui:checkbox(section, "Target Validation Debug", { tip = "Check this to display current target's validation." })
@@ -227,7 +225,6 @@ function br.ui:createConfigWindow()
         section = br.ui:section("Developer Options", { window = br.ui.window.config })
         br.ui:checkbox(section, "Dev Mode", { tip = "|cffFF0000WARNING! This will expose the BR table to global for testing purposes.  Do not use unless you know what you're doing." })
         br.ui:checkbox(section, "Debug Timers", { tip = "Useless to users, for Devs." })
-        br.ui:checkbox(section, "Cache Debuffs", { tip = "Experimental feature still in testing" })
         br.ui:checkbox(section, "Unit ID In Tooltip", { tip = "Show/Hide Unit IDs in Tooltip" })
     end
 

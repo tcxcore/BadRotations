@@ -20,8 +20,9 @@ end
 --- Whether the player can pay cost of a power type and still have keep left, counting what earlier casts
 --- are promised and the game hasn't charged yet (cast:getPromisedPower). A value BR may not use: false.
 -- if br.functions.power:isAffordable(0, cost, healCost) then
-function power:isAffordable(powerType, cost, keep)
-	local current = power:getPower("player", powerType)
+-- unit: whose power is read (combo points: the unit they are on); "player" when left out
+function power:isAffordable(powerType, cost, keep, unit)
+	local current = power:getPower(unit or "player", powerType)
 	if type(current) ~= "number" or not br.functions.misc:canUseValue(current) then return false end
 	return current - br.engines.cast:getPromisedPower(powerType) - (cost or 0) >= (keep or 0)
 end
@@ -35,12 +36,104 @@ function power:getMaxRuneCDPercent()
 	return maxPct
 end
 
+-- Combo points on Classic-era clients sit on one enemy (a builder on another starts over there), and
+-- GetComboPoints reads them on your target only: 0 on a non-target holding 5 (2026-11-26 logs). The holder is
+-- the unit of your last cast when your combo points changed; the two events come in either order. A builder that moves
+-- the points to another enemy at the same count fires no change at all (2026-11-27 12:19:22, 1 -> 1): a spell seen
+-- raising your points is learned as a builder, and one of those landing on another enemy moves the holder there.
+local COMBO_PAIR_WINDOW = 0.5
+local comboHolder              -- GUID of the unit holding your combo points
+local lastCastGUID, lastCastAt -- your last spell at another unit (the combat log)
+local lastCastID               -- and its spell ID
+local comboRiseAt, comboRiseUp -- your combo points changed with no cast to pair with yet; whether they went up
+local builders = {}            -- spell ID -> true: seen raising your combo points (learned, never listed)
+
+-- Diagnostic (2026-11-27: the points read on a cleave pick contradicted the count): each change in your combo points,
+-- the cast it was paired with and the holder, to Melee.log
+local comboLine = br.log and br.log:file("Melee.log")
+local names = {}                  -- GUID -> name, for the lines
+local lastCastName, lastCombo = nil, 0
+local function guidName(guid) return guid and (names[guid] or "?") or "none" end
+local function logCombo(text)
+	if not comboLine then return end
+	local tg = br.game.UnitGUID("target")
+	local onTarget = br.game.GetComboPoints("player", "target")
+	comboLine(("COMBO %s | holder %s | your target %s, the game reads %s on it"):format(text, guidName(comboHolder),
+		br.functions.misc:canUseValue(tg) and tg and (br.game.UnitName("target") or "?") or "none",
+		br.functions.misc:canUseValue(onTarget) and tostring(onTarget) or "<SECRET>"))
+end
+
+-- The combat log: your spell (spellID, spellName) went out at destGUID (destName; not yourself)
+function power:noteCastAt(destGUID, destName, spellName, spellID)
+	local now = br.game.GetTime()
+	lastCastGUID, lastCastAt, lastCastName, lastCastID = destGUID, now, spellName, spellID
+	if destName then names[destGUID] = destName end
+	if comboRiseAt and now - comboRiseAt <= COMBO_PAIR_WINDOW then
+		local gap = now - comboRiseAt
+		if comboRiseUp and spellID then builders[spellID] = true end
+		comboHolder, comboRiseAt = destGUID, nil
+		logCombo(("paired late: %s at %s %.2fs after the change"):format(tostring(spellName), guidName(destGUID), gap))
+	end
+end
+
+-- The combat log: your spell (spellID) hit destGUID. A learned builder landing on another enemy moved your points there,
+-- even when the count stayed the same and the game said nothing.
+function power:noteHitAt(destGUID, destName, spellName, spellID)
+	if not (spellID and builders[spellID]) or destGUID == comboHolder then return end
+	if destName then names[destGUID] = destName end
+	comboHolder = destGUID
+	logCombo(("holder moved: builder %s landed at %s"):format(tostring(spellName), guidName(destGUID)))
+end
+
+-- The combat log: your spell at destGUID was avoided (missType: DODGE, PARRY, ...), so it gave no points
+function power:noteMissAt(destGUID, destName, spellName, missType)
+	if destName then names[destGUID] = destName end
+	logCombo(("%s at %s missed (%s), no points from it"):format(tostring(spellName), guidName(destGUID), tostring(missType)))
+end
+
+local comboEvents = br.game.CreateFrame("Frame")
+comboEvents:RegisterUnitEvent("UNIT_POWER_FREQUENT", "player")
+comboEvents:SetScript("OnEvent", function(_, _, _, powerToken)
+	if powerToken ~= "COMBO_POINTS" then return end
+	local combo = br.game.UnitPower("player", 4)
+	if not br.functions.misc:canUseValue(combo) then return end
+	-- any update with points, not only a rise: a builder at another enemy at 1 point leaves the count at 1 (2026-11-26)
+	local was = lastCombo
+	lastCombo = combo
+	if combo > 0 then
+		local now = br.game.GetTime()
+		if lastCastAt and now - lastCastAt <= COMBO_PAIR_WINDOW then
+			if combo > was and lastCastID then builders[lastCastID] = true end
+			comboHolder, comboRiseAt = lastCastGUID, nil
+			logCombo(("%d -> %d, paired with %s at %s %.2fs before"):format(was, combo, tostring(lastCastName), guidName(lastCastGUID), now - lastCastAt))
+		else
+			comboRiseAt, comboRiseUp = now, combo > was
+			logCombo(("%d -> %d, no cast in the last %.1fs yet (waiting to pair)"):format(was, combo, COMBO_PAIR_WINDOW))
+		end
+	else
+		logCombo(("%d -> 0"):format(was))
+	end
+end)
+
 -- if br.functions.power:getPower("target", 4) > 0 then
--- The unit's power of that type (index 4: the player's combo points on the unit, the one combo point read), as the
--- game reports it.
+-- The unit's power of that type (index 4: the player's combo points on the unit; on a non-target, from the
+-- holder above), as the game reports it.
 -- Clearcasting and similar free casts are the cast engine's concern, not a different power value.
 function power:getPower(Unit, index)
-	if index == 4 then return br.game.GetComboPoints("player", Unit) end
+	if index == 4 then
+		local combo = br.game.GetComboPoints("player", Unit)
+		if Unit == "target" or not br.functions.misc:canUseValue(combo) or combo ~= 0 then return combo end
+		local guid = br.game.UnitGUID(Unit)
+		if not br.functions.misc:canUseValue(guid) or guid == nil then return combo end
+		-- Your target passed as an object reads 0 there; the game counts it only as "target" (2026-11-27 12:17: a pick
+		-- that was your target read 0 while holding 3, and the cleave switch threw them away)
+		if guid == br.game.UnitGUID("target") then return br.game.GetComboPoints("player", "target") end
+		if guid ~= comboHolder then return combo end
+		local onTarget = br.game.GetComboPoints("player", "target") -- the game's word: they're on your target
+		if not br.functions.misc:canUseValue(onTarget) or onTarget ~= 0 then return combo end
+		local all = br.game.UnitPower("player", 4)
+		return br.functions.misc:canUseValue(all) and all or combo
+	end
 	return br.game.UnitPower(Unit, index)
 end
 
@@ -163,6 +256,14 @@ function power:getSoulShardFrac()
 	return br.game.UnitPower("player", soulShards, true) / displayMod
 end
 
+-- What a GetSpellPowerCost entry costs: minCost is always there and can be 0 with the cost in cost; read 0, the
+-- spell looked free and the gate let Cat Form through on 21 mana 132 times (2026-11-15, Forever; which field
+-- Forever fills is unconfirmed, Cast.log's NOT ENOUGH POWER lines show both)
+local function amountOf(entry)
+	local minCost = entry.minCost
+	return (type(minCost) == "number" and minCost > 0) and minCost or entry.cost or 0
+end
+
 function power:getSpellCost(spell)
 	if spell == nil then
 		return 0
@@ -194,12 +295,10 @@ function power:getSpellCost(spell)
 		return 0
 	elseif not t[1]["minCost"] then
 		return 0
-	elseif not t[2] then
-		return t[1]["minCost"], t[1]["cost"], t[1]["type"]
-	elseif not t[2]["minCost"] then
-		return t[1]["minCost"], t[1]["cost"], t[1]["type"]
+	elseif not t[2] or not t[2]["minCost"] then
+		return amountOf(t[1]), t[1]["cost"], t[1]["type"]
 	else
-		return t[1]["minCost"], t[1]["cost"], t[1]["type"], t[2]["minCost"], t[2]["cost"]
+		return amountOf(t[1]), t[1]["cost"], t[1]["type"], amountOf(t[2]), t[2]["cost"]
 	end
 end
 
@@ -221,11 +320,7 @@ function power:getSpellCosts(spellID)
 	local list = br.game.C_Spell.GetSpellPowerCost(spellID)
 	if type(list) ~= "table" then return costs end
 	for _, entry in ipairs(list) do
-		-- minCost is always there and can be 0 with the cost in cost; read 0, the spell looked free and the gate
-		-- let Cat Form through on 21 mana 132 times (2026-11-15, Forever; which field Forever fills is unconfirmed,
-		-- Cast.log's NOT ENOUGH POWER lines show both)
-		local minCost = entry.minCost
-		local amount = (type(minCost) == "number" and minCost > 0) and minCost or entry.cost or 0
+		local amount = amountOf(entry)
 		local otherAura = (entry.requiredAuraID or 0) ~= 0 and entry.hasRequiredAura == false
 		if entry.type ~= nil and amount > 0 and not otherAura then
 			costs[#costs + 1] = { type = entry.type, amount = amount }
@@ -315,22 +410,22 @@ function power:runesCount(rt, include_death, position)
 	return result
 end
 
+-- Seconds until runeIndex runes are ready: the (runeIndex - ready)-th soonest of those recharging (each rune's own
+-- time, so it holds however many recharge at once). Was the sum of every recharging rune's time (2026-11-16 audit:
+-- 2 ready, 9/8/7/6 s left, ttm(3) read 30, not 6). 0 when enough are ready; the last one's time asked for more.
 function power:runeTimeTill(runeIndex)
-	local runeCDs = {}
-	local runeCount = 0
-	local timeTill = 0
+	local recharging = {}
+	local ready = 0
 	for i = 1, 6 do
-		local start, duration, ready = br.game.GetRuneCooldown(i)
-		if ready then
-			runeCount = runeCount + 1
+		local _, _, isReady = br.game.GetRuneCooldown(i)
+		if isReady then
+			ready = ready + 1
 		else
-			runeCDs[i] = br.functions.power:runeRecharge(i)
+			recharging[#recharging + 1] = br.functions.power:runeRecharge(i)
 		end
 	end
-	if runeCount < runeIndex then
-		for _, v in pairs(runeCDs) do
-			timeTill = timeTill + v
-		end
-	end
-	return timeTill
+	local needed = (runeIndex or 1) - ready
+	if needed <= 0 or #recharging == 0 then return 0 end
+	table.sort(recharging)
+	return recharging[math.min(needed, #recharging)]
 end

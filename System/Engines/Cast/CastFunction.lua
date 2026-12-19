@@ -7,10 +7,33 @@ local E = cast.internal
 -- Spells queued to cast (by /br queue or the Queue Casting option): { id, name, target, ... }
 cast.queue = cast.queue or {}
 
+--- Where spellID sits in the Queue Casting queue (1 = next), or nil when it isn't queued.
+-- if br.engines.cast:queuedIndex(spellID) then
+function cast:queuedIndex(spellID)
+	for i = 1, #cast.queue do
+		if cast.queue[i].id == spellID then return i end
+	end
+	return nil
+end
+
 -- True while a profile's .whileCasting cast or item use runs (API/Cast.lua, API/Use.lua): it may
 -- go out during the player's own cast or channel. Cleared each tick (Rotation:startRotation), in
 -- case a profile error left it set.
 cast.allowWhileCasting = false
+
+-- Names of the crowd control spells in br.lists.longCC (by name: the list holds one rank's ID), built once
+local ccNames
+local function isCrowdControlSpell(spellID)
+	if ccNames == nil then
+		ccNames = {}
+		for id in pairs(br.lists.longCC or {}) do
+			local name = br.functions.spell:getName(id)
+			if name then ccNames[name] = true end
+		end
+	end
+	local name = br.functions.spell:getName(spellID)
+	return name ~= nil and ccNames[name] == true
+end
 
 -- The player's cast state only changes with a send, an item use or a cast stop (cast.actions), so
 -- ownCastHold below is asked again only in a new tick or after one
@@ -259,9 +282,42 @@ local function runCastFunction(self, thisUnit, castType, minUnits, effectRng, sp
 		return false
 	end
 
+	-- A damage spell at a unit you can't attack (a friendly target): the game only answers "Invalid target"
+	if ctx.spellType == "Harmful" and thisUnit ~= "player" and not br.game.UnitCanAttack("player", thisUnit) then
+		E.recordRefusal(spellID, "CANNOT_ATTACK", "you can't attack this unit")
+		return false
+	end
+
+	-- A damage spell only at a unit BR may attack (misc:isValidUnit: 2026-12-06, the user: anything BR casts
+	-- on needs to be a valid target). Crowd control is exempt: "Don't break CCs" makes a controlled mob
+	-- invalid, and renewing the control on it is the point.
+	if ctx.spellType == "Harmful" and not br.functions.unit:GetUnitIsUnit(thisUnit, "player")
+		and not isCrowdControlSpell(spellID)
+	then
+		local valid, reason = br.functions.misc:isValidUnit(thisUnit)
+		if not valid then
+			E.recordRefusal(spellID, "INVALID_TARGET", reason or "not a unit BR may attack")
+			return false
+		end
+	end
+
+	-- The combat log said this kind of mob is immune to this spell (cast:noteImmune)
+	if castType ~= "pet" and br.engines.cast:isImmune(spellID, thisUnit) then
+		E.recordRefusal(spellID, "IMMUNE", "the combat log said this kind of mob is immune to this spell")
+		return false
+	end
+
 	-- The game refused this spell while the player moved: not sent again until they stop
 	if br.engines.cast:isRejected("moving", spellID, "player") then
 		E.recordRefusal(spellID, "MOVING", "the game refused it while you move; waits until you stop")
+		return false
+	end
+	if br.engines.cast:isStunRefused(spellID) then
+		E.recordRefusal(spellID, "STUNNED", "the game just said you're stunned; tries again in a second")
+		return false
+	end
+	if br.engines.cast:isRejected("outdoors", spellID, "player") then
+		E.recordRefusal(spellID, "OUTDOORS", "the game just said it only works outside")
 		return false
 	end
 
@@ -337,7 +393,7 @@ function cast:castQueue()
 				-- Entries hold id, name, target and queuedAt (Readers/combatlog.lua); castType and the
 				-- AoE settings are optional and default like a plain cast.<spell>(target).
 				if br.engines.cast:createCastFunction(entry.target, entry.castType, entry.minUnits, entry.effectRng,
-					entry.id, entry.name) then return end
+					entry.id, entry.name) then return true end
 			end
 		end
 	end

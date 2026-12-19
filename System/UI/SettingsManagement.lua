@@ -123,18 +123,19 @@ local function tableSave(tbl, filename)
     br.game.WriteFile(filename, serialize(tbl), false)
 end
 
--- A table from file text written by serialize (nil for no text)
+-- How many previous versions of a settings file are kept, as <file>.bak1 .. .bakN
+local SETTINGS_BACKUPS = 3
+
+-- A table from file text written by serialize: nil for no text; nil, true for text that doesn't read back (a save
+-- cut short by a crash leaves half a file)
 local function parse(file, name)
     if file == nil or file == "" then
         return
     end
     local ftables = br.game.loadstring(file, name)
-    local tables
-    if (ftables) then
-        tables = ftables()
-    else
-        tables = {}
-    end
+    local ok, tables = false, nil
+    if ftables then ok, tables = pcall(ftables) end
+    if not ok or type(tables) ~= "table" or type(tables[1]) ~= "table" then return nil, true end
     for idx = 1, #tables do
         local tolinki = {}
         for i, v in pairs(tables[idx]) do
@@ -154,8 +155,20 @@ local function parse(file, name)
 end
 
 -- The Load Function
+-- A file that doesn't read back isn't "no file" (that would load defaults over it, and the next save would
+-- replace it): its newest backup that reads is loaded instead, and the player is told.
 local function tableLoad(sfile)
-    return parse(br.game.ReadFile(sfile), sfile)
+    local tbl, unreadable = parse(br.game.ReadFile(sfile), sfile)
+    if not unreadable then return tbl end
+    for i = 1, SETTINGS_BACKUPS do
+        local backup = parse(br.game.ReadFile(sfile .. ".bak" .. i), sfile)
+        if backup then
+            br.log:error("Settings file can't be read (damaged): " .. tostring(sfile) .. ". Loaded its backup .bak" .. i .. " instead.")
+            return backup
+        end
+    end
+    br.log:error("Settings file can't be read (damaged) and has no backup that reads: " .. tostring(sfile))
+    return nil
 end
 
 --- A small table this flavour keeps across sessions (Settings/<Flavour>/<name>.lua): what BR learned about
@@ -223,7 +236,6 @@ function settingsManagement:defaultSettings()
 		br.data.settings.buttonSize = 32
 		br.data.settings.font = "Fonts/arialn.ttf"
 		br.data.settings.fontsize = 16
-		br.data.settings.wiped = true
 	end
 	-- Define Minimap Button if no settings exist
 	if (br.data.settings and br.data.settings.minimapButton == nil) then
@@ -334,11 +346,14 @@ function settingsManagement:registerAllOptions()
 		end
 	end
 	if #failedPages > 0 then
+		settingsManagement.registeredUI = nil
 		br.log:warning(#failedPages .. " option pages failed to load, settings clean-up skipped:")
 		for _, failMsg in ipairs(failedPages) do br.log:more("  - " .. failMsg) end
 		return false
 	end
 	if pagesRun > 0 then br.functions.misc:checkKeyClashes() end
+	-- the mirror every page filled; loadSettings starts a new one, so a clean-up waits for the next full run
+	settingsManagement.registeredUI = pagesRun > 0 and br.data.ui or nil
 	return pagesRun > 0
 end
 
@@ -361,6 +376,12 @@ function settingsManagement:cleanSettings()
 		-- This prevents cleaning when UI hasn't been fully initialized yet
 		if not br.data.ui then
 			br.log:warning("Settings clean-up skipped: no option pages are built yet")
+			return
+		end
+		-- Logout, Export and /br clean too: options a page never reached (it failed, or never ran since the
+		-- settings were loaded) would read as orphaned and be removed
+		if br.data.ui ~= settingsManagement.registeredUI then
+			br.log:warning("Settings clean-up skipped: not every option page has registered since the settings loaded")
 			return
 		end
 
@@ -510,7 +531,6 @@ function settingsManagement:cleanSettings()
 			if #removedItems > 0 then
 				br.log:say("Settings", "Clean-up removed " .. #removedItems .. " duplicate/orphaned setting(s)")
 				-- Save immediately so cleaned settings persist
-				br.data.collectGarbage = false -- Prevent re-running cleanup
 				settingsManagement:saveSettings()
 			end
 			-- The option windows were built with the defaults: the caller rebuilds them
@@ -520,7 +540,6 @@ function settingsManagement:cleanSettings()
 end
 
 -- Number of backups kept per settings file (savedSettings.lua.bak1 is the newest)
-local SETTINGS_BACKUPS = 3
 -- Below this many saved values a file is too small for the emptied-settings guard to judge
 local GUARD_MIN_VALUES = 40
 
@@ -603,7 +622,7 @@ local function splitLegacyGeneral(slot)
 	return copy
 end
 -- Global UI values kept in br.data.settings (saved with the character's Bot Options)
-local GLOBAL_UI_KEYS = { "font", "fontsize", "buttonSize", "wiped", "mainButton", "minimapButton" }
+local GLOBAL_UI_KEYS = { "font", "fontsize", "buttonSize", "mainButton", "minimapButton" }
 -- Per-spec window layout tables in br.data.settings[spec] (saved with the character's Bot Options)
 local WINDOW_KEYS = { "config", "profile", "debug" }
 -- Per-spec keys that belong to the selection / profile rather than to a page
@@ -754,8 +773,8 @@ local function writeSettingsFile(path, data, label, allowEmpty)
 	local content = serialize(data)
 	local current = br.game.ReadFile(path)
 	if content == current then return true end
+	local onDisk, unreadable = parse(current, path)
 	if not allowEmpty then
-		local onDisk = parse(current, path)
 		local reverted, customised = countReverted(data.pages, onDisk and onDisk.pages)
 		if reverted >= GUARD_MIN_REVERTED and reverted >= customised / 2 then
 			br.log:error("Settings not saved (" .. label .. "): " .. reverted .. " of your " .. customised
@@ -770,7 +789,8 @@ local function writeSettingsFile(path, data, label, allowEmpty)
 			return false
 		end
 	end
-	if (allowEmpty or not backedUp[path]) and current ~= nil and current ~= "" then
+	-- a damaged file isn't kept as a backup: it would push a good one out
+	if (allowEmpty or not backedUp[path]) and current ~= nil and current ~= "" and not unreadable then
 		rotateBackups(path, current)
 		backedUp[path] = true
 	end
@@ -965,7 +985,8 @@ function settingsManagement:loadSettings(profile)
 end
 
 --- Saves the current settings: the character's Bot/Base Options files and the profile's settings
--- file. wipe = true resets them (the "Reset Options" path). quiet = true leaves out the chat lines.
+-- file. wipe = true resets the character's two (the "Reset Options" path); the profile's file is shared by every
+-- character on that class, spec and profile, so it keeps what it has. quiet = true leaves out the chat lines.
 function settingsManagement:saveSettings(wipe, quiet)
 	local profile = br.loader.selectedProfileName
 	-- "None" means no rotation is loaded; saving it would only store defaults (and create a folder)
@@ -979,11 +1000,12 @@ function settingsManagement:saveSettings(wipe, quiet)
 		return
 	end
 	local specKey = br.loader.selectedSpec
-	local files = wipe and { bot = {}, base = {}, profile = {} } or currentFiles()
+	local files = currentFiles()
+	if wipe then files.bot, files.base = {}, {} end
 	if not quiet then br.game.print("Saving Profiles and Settings to Directory: " .. tostring(profileDir)) end
 	writeSettingsFile(botOptionsPath(), files.bot, "Bot Options", wipe)
 	writeSettingsFile(baseOptionsPath(specKey), files.base, "Base Options", wipe)
-	writeSettingsFile(profileDir .. "settings.lua", files.profile, profile, wipe)
+	writeSettingsFile(profileDir .. "settings.lua", files.profile, profile)
 	touchIndex(specKey)
 	if not quiet then br.game.print("Saved Settings for Profile " .. profile) end
 end
@@ -1060,6 +1082,8 @@ function settingsManagement:loadSnapshot(dir, parts, label, legacyDir)
 		br.log:warning("No saved " .. label .. " found.")
 		return false
 	end
+	-- What changed since the last save first (the reload reads every file back): the parts not loaded keep it
+	settingsManagement:saveIfLoaded()
 	local profileDir = settingsManagement:checkDirectories(nil, nil, specKey, br.loader.selectedProfileName)
 	local live = { bot = botOptionsPath(), base = baseOptionsPath(specKey), profile = profileDir .. "settings.lua" }
 	for part, data in pairs(files) do writeSettingsFile(live[part], data, label, true) end
@@ -1122,8 +1146,6 @@ br.lifecycle:onLogout(20, "settings", function()
 	if not br.bootstrap:canSave() then return end
 	br.ui:saveWindowPosition()
 	settingsManagement:cleanSettings()
-	local profile = br.data.settings[br.loader.selectedSpec] and br.data.settings[br.loader.selectedSpec][br.loader.selectedProfile]
-	if profile and profile["PageList"] then br.game.wipe(profile["PageList"]) end
 	if br.functions.misc:getOptionCheck("Reset Options") then
 		settingsManagement:saveSettings(true) -- "Reset Options": the defaults are saved instead
 	else

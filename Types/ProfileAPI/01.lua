@@ -847,6 +847,7 @@
 ---@field feralChargeBear T
 ---@field feralChargeCat T
 ---@field feralFrenzy T
+---@field feralInstinct T
 ---@field feralLunge T
 ---@field feralSpirit T
 ---@field ferociousBite T
@@ -1991,6 +1992,7 @@
 ---@field showNoMercy T
 ---@field shrapnelBomb T
 ---@field shred T
+---@field shreddingAttacks T
 ---@field shroudOfConcealment T
 ---@field shroudedInDarkness T
 ---@field shurikenStorm T
@@ -2802,6 +2804,7 @@
 ---@field envelopingMist T
 ---@field envenom T
 ---@field eradicatingBlow T
+---@field escapeArtist T
 ---@field essenceBurst T
 ---@field essenceFont T
 ---@field evasion T
@@ -3394,6 +3397,7 @@
 ---@field essenceBreak T
 ---@field executionSentence T
 ---@field executionersPrecision T
+---@field exposeArmor T
 ---@field exposedWound T
 ---@field expurgation T
 ---@field eyeOfCorruption T
@@ -3887,39 +3891,39 @@
 ---@field soulShards T
 
 ---@class BR.Keys.Totems<T>
----@field capacitorTotem T
----@field diseaseCleansingTotem T
----@field earthElementalTotem T
----@field earthbindTotem T
+---@field capacitor T
+---@field diseaseCleansing T
+---@field earthElemental T
+---@field earthbind T
 ---@field earthquake T
----@field fireElementalTotem T
----@field fireNovaTotem T
----@field fireResistanceTotem T
+---@field fireElemental T
+---@field fireNova T
+---@field fireResistance T
 ---@field flameShock T
----@field flametongueTotem T
----@field frostResistanceTotem T
----@field graceOfAirTotem T
----@field groundingTotem T
----@field healingStreamTotem T
----@field healingTideTotem T
----@field magmaTotem T
----@field manaSpringTotem T
----@field manaTideTotem T
----@field natureResistanceTotem T
----@field poisonCleansingTotem T
----@field searingTotem T
----@field sentryTotem T
----@field stoneclawTotem T
----@field stoneskinTotem T
----@field stormlashTotem T
----@field strengthOfEarthTotem T
+---@field flametongue T
+---@field frostResistance T
+---@field graceOfAir T
+---@field grounding T
+---@field healingStream T
+---@field healingTide T
+---@field magma T
+---@field manaSpring T
+---@field manaTide T
+---@field natureResistance T
+---@field poisonCleansing T
+---@field searing T
+---@field sentry T
+---@field stoneclaw T
+---@field stoneskin T
+---@field stormlash T
+---@field strengthOfEarth T
 ---@field totemOfWrath T
----@field tranquilAirTotem T
----@field tremorTotem T
----@field windfuryTotem T
----@field windwalkTotem T
----@field windwallTotem T
----@field wrathOfAirTotem T
+---@field tranquilAir T
+---@field tremor T
+---@field windfury T
+---@field windwalk T
+---@field windwall T
+---@field wrathOfAir T
 
 ---@class BR.talent.rank
 ---@field aFeastOfSouls integer
@@ -4485,6 +4489,7 @@
 ---@field felineSwiftness integer
 ---@field feralAffinity integer
 ---@field feralFrenzy integer
+---@field feralInstinct integer
 ---@field feralSpirit integer
 ---@field ferocityOfXuen integer
 ---@field ferrenMarcussFervor integer
@@ -5262,6 +5267,7 @@
 ---@field shootingStars integer
 ---@field shotInTheDark integer
 ---@field showNoMercy integer
+---@field shreddingAttacks integer
 ---@field shroudedInDarkness integer
 ---@field shurikenTornado integer
 ---@field shurikenToss integer
@@ -5712,7 +5718,7 @@ function C1.stackMax(thisUnit, sourceUnit) end
 --- Checks if a spell can be cast based on various parameters.
 --- The function name is dynamically generated based on the spell name.
 ---@class BR.cast.able.Spell
----@overload fun(thisUnit?: string, castType?: string, minUnits?: number, effectRng?: number, predict?: boolean|number, predictPad?: boolean, enemies?: table): boolean
+---@overload fun(thisUnit?: string, castType?: string|number, minUnits?: number, effectRng?: number, predict?: boolean|number, predictPad?: boolean, enemies?: table): boolean
 ---@field aoe fun(range?: number, minUnits?: number, unit?: string): boolean
 ---@field cone fun(range?: number, angle?: number, minUnits?: number): boolean
 ---@field dead fun(unit?: string): boolean
@@ -5731,7 +5737,7 @@ local C3 = {}
 --- Checks if a spell can be cast by its ID based on various parameters.
 ---@param spellID? number The ID of the spell to check.
 ---@param thisUnit? string The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
----@param castType? string Defines the type of AoE or special cast conditions.
+---@param castType? string|number Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
 ---@param minUnits? number Minimum number of units needed to be hit by AoE spell.
 ---@param effectRng? number The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
 ---@param predict? boolean|number ground: true to predict enemy movement. cone: its angle in degrees;
@@ -5743,7 +5749,7 @@ function C3.id(spellID, thisUnit, castType, minUnits, effectRng, predict, predic
 --- Checks if a spell can be cast by its Name based on various parameters.
 ---@param spellName? string The Name of the spell to check.
 ---@param thisUnit? string The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
----@param castType? string Defines the type of AoE or special cast conditions.
+---@param castType? string|number Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
 ---@param minUnits? number Minimum number of units needed to be hit by AoE spell.
 ---@param effectRng? number The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
 ---@param predict? boolean|number ground: true to predict enemy movement. cone: its angle in degrees;
@@ -5916,7 +5922,7 @@ local C17 = {}
 --- end
 --- ```
 ---@class BR.cast.opener.Spell
----@overload fun(): boolean
+---@overload fun(thisUnit?: string, castType?: string|number, minUnits?: number, effectRng?: number, predict?: boolean|number, predictPad?: boolean, enemies?: table): boolean
 ---@field aoe fun(range?: number, minUnits?: number, unit?: string): boolean
 ---@field cone fun(range?: number, angle?: number, minUnits?: number): boolean
 ---@field dead fun(unit?: string): boolean
@@ -5996,7 +6002,7 @@ local C23 = {}
 --- cast.consecration.rank(1).aoe(8, 3)           -- the forms work at a rank, and on cast.able / cast.opener
 --- ```
 ---@class BR.cast.Spell
----@overload fun(thisUnit?: string, castType?: string, minUnits?: number, effectRng?: number, predict?: boolean|number, predictPad?: boolean, enemies?: table): boolean
+---@overload fun(thisUnit?: string, castType?: string|number, minUnits?: number, effectRng?: number, predict?: boolean|number, predictPad?: boolean, enemies?: table): boolean
 ---@field aoe fun(range?: number, minUnits?: number, unit?: string): boolean
 ---@field cone fun(range?: number, angle?: number, minUnits?: number): boolean
 ---@field dead fun(unit?: string): boolean
@@ -6039,7 +6045,7 @@ function C27.form(formIndex) end
 --- Cast a spell by its ID based on various parameters.
 ---@param spellID? number The ID of the spell to cast.
 ---@param thisUnit? string The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
----@param castType? string Defines the type of AoE or special cast conditions.
+---@param castType? string|number Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
 ---@param minUnits? number Minimum number of units needed to be hit by AoE spell.
 ---@param effectRng? number The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
 ---@param predict? boolean|number ground: true to predict enemy movement. cone: its angle in degrees;
@@ -6059,7 +6065,7 @@ function C27.macro(macroText, associatedSpellID, lockDuration) end
 --- Cast a spell by its Name based on various parameters.
 ---@param spellName? string The name of the spell to cast.
 ---@param thisUnit? string The target unit for the spell. Can be standard WoW units, dynamic units, or special parameters.
----@param castType? string Defines the type of AoE or special cast conditions.
+---@param castType? string|number Defines the type of AoE or special cast conditions (thisUnit "groundLocation":
 ---@param minUnits? number Minimum number of units needed to be hit by AoE spell.
 ---@param effectRng? number The AoE's reach: the radius for aoe/ground/targetAOE, the length for cone/rect.
 ---@param predict? boolean|number ground: true to predict enemy movement. cone: its angle in degrees;
@@ -7617,25 +7623,29 @@ local C49 = {}
 --- ```
 ---@param cost? number What the spell costs (cast.cost.<spell>())
 ---@param keep? number How much to keep back (a heal's cost, the mana to shift back into a form)
+---@param thisUnit? string Combo points only: the unit they were built on
 ---@return boolean
-function C49.affordable(cost, keep) end
+function C49.affordable(cost, keep, thisUnit) end
 
 --- Gets the amount of specified power until max is reached
+---@param thisUnit? string Combo points only: the unit they were built on
 ---@return number
-function C49.deficit() end
+function C49.deficit(thisUnit) end
 
 --- Gets the amount with its fraction: Death Knight runes counting the next rune's recharge,
 --- soul shards with fragments (Destruction); other powers as power.<powerType>()
+---@param thisUnit? string Combo points only: the unit they were built on
 ---@return number
-function C49.frac() end
+function C49.frac(thisUnit) end
 
 --- Gets the maximum aount of the specified power
 ---@return number
 function C49.max() end
 
 --- Gets the current amount of specified power as a percentage
+---@param thisUnit? string Combo points only: the unit they were built on
 ---@return number
-function C49.percent() end
+function C49.percent(thisUnit) end
 
 --- Gets the current rate of regeneration for the specified power, per second (in combat)
 ---@return number
@@ -8340,6 +8350,7 @@ function C52.texture() end
 ---@field felineSwiftness boolean # true while the talent is taken
 ---@field feralAffinity boolean # true while the talent is taken
 ---@field feralFrenzy boolean # true while the talent is taken
+---@field feralInstinct boolean # true while the talent is taken
 ---@field feralSpirit boolean # true while the talent is taken
 ---@field ferocityOfXuen boolean # true while the talent is taken
 ---@field ferrenMarcussFervor boolean # true while the talent is taken
@@ -9117,6 +9128,7 @@ function C52.texture() end
 ---@field shootingStars boolean # true while the talent is taken
 ---@field shotInTheDark boolean # true while the talent is taken
 ---@field showNoMercy boolean # true while the talent is taken
+---@field shreddingAttacks boolean # true while the talent is taken
 ---@field shroudedInDarkness boolean # true while the talent is taken
 ---@field shurikenTornado boolean # true while the talent is taken
 ---@field shurikenToss boolean # true while the talent is taken

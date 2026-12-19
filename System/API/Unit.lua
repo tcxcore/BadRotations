@@ -120,7 +120,7 @@ br.api.build.unit = function(api)
         local spellRef = br.functions.spell:getSpellIdFromRef(outOfFormSpell)
         -- Until a form is up again, other casts leave the mana to shift back (see cast:getReshiftOwed)
         br.engines.cast:setReshiftOwed(formSpellID, spellRef)
-        if br.debug.form then br.debug.form:noteLeftFormFor(spellRef) end
+        if br.debug.form then br.debug.form:noteLeftFormFor(spellRef, formSpellID) end
         br.log:debug("Cancel Form [" .. tostring(spellRef and br.functions.spell:getName(spellRef) or spellRef) .. "]")
         return true
     end
@@ -155,7 +155,8 @@ br.api.build.unit = function(api)
         local spellCasting = br.engines.cast:getCastName(thisUnit)
         if spellID == nil then return spellCasting ~= nil end
         local spellName = br.functions.spell:getName(spellID)
-        return tostring(spellCasting) == tostring(spellName)
+        -- not "nil" == "nil": a unit that isn't casting, asked about a spell with no name
+        return spellCasting ~= nil and spellCasting == spellName
     end
 
     --- True while the unit casts a spell from the tank buster list (System/Lists/TankBusters.lua)
@@ -191,6 +192,15 @@ br.api.build.unit = function(api)
         return br.functions.unit:clearTarget()
     end
 
+    --- Check if the gap to a unit is shrinking (you closing in, or it coming at you), from one ask to the next
+    -- @function unit.closing
+    -- @param thisUnit The unit to check
+    -- @return boolean True while the gap shrinks; asks in the same frame get the first answer
+    -- @usage if unit.closing("target") and cast.able.prowl() then
+    unit.closing = function(thisUnit)
+        return br.functions.unit:isClosing(thisUnit)
+    end
+
     --- Get combat time
     -- @function unit.combatTime
     -- @return number Time in combat in seconds
@@ -203,6 +213,17 @@ br.api.build.unit = function(api)
     -- @return number Critical strike chance percentage
     unit.critChance = function()
         return br.functions.misc:getCritChance()
+    end
+
+    --- The crowd control on a unit, from BR's long-CC list: "cc" (out of the fight: polymorph, sap, trap...),
+    -- "fear" (out of the fight but running loose), "root" (held in place), or false. "Don't break CCs"
+    -- already keeps BR's own picks off such units; this is for a profile's own rules (holding area
+    -- attacks near one, say).
+    -- @function unit.crowdControlled
+    -- @param thisUnit The unit to check, defaults to "target" if nil
+    -- @return string|boolean "cc", "fear", "root" or false
+    unit.crowdControlled = function(thisUnit)
+        return br.functions.misc:isLongTimeCCed(thisUnit or "target")
     end
 
     --- Get a dead player in your group, to resurrect
@@ -394,11 +415,38 @@ br.api.build.unit = function(api)
         return br.functions.unit:getFightLength(thisUnit or "target")
     end
 
+    --- Check if a fleeing target has got away from melee: fled out of melee for 2 sec within 30 yd, so finish it
+    -- from range. Holds until it dies, stops fleeing in melee range or you ask about another unit.
+    -- @function unit.fleeingAway
+    -- @param thisUnit The unit to check
+    -- @return boolean True once it has got away
+    -- @return boolean True while the 2 sec wait runs
+    -- @usage local gone, waiting = unit.fleeingAway("target")
+    unit.fleeingAway = function(thisUnit)
+        return br.functions.unit:isFleeingAway(thisUnit)
+    end
+
+    --- Start unit.fleeingAway's wait over (you got into reach some other way, a charge say)
+    -- @function unit.fleeingAwayRestart
+    -- @return nil
+    unit.fleeingAwayRestart = function()
+        return br.functions.unit:restartFleeingAway()
+    end
+
     --- Check if player is flying
     -- @function unit.flying
     -- @return boolean True if player is flying
     unit.flying = function()
         return br.functions.misc:isFlying()
+    end
+
+    --- Check if a unit isn't worth an ability: a totem, or anything one average white hit kills
+    -- @function unit.fodder
+    -- @param thisUnit The unit to check
+    -- @return boolean True when the auto attack should take it
+    -- @usage if not unit.fodder("target") and cast.able.rake("target") then
+    unit.fodder = function(thisUnit)
+        return br.functions.unit:isFodder(thisUnit)
     end
 
     --- Get current shapeshift form
@@ -605,6 +653,36 @@ br.api.build.unit = function(api)
         return br.functions.unit:inVehicle()
     end
 
+    --- Whether the game has just refused a behind-only cast of yours on the unit although BR's own check says you
+    -- are behind it (for about 10 seconds). BR can't tell where behind is for that unit then: don't wait to get
+    -- behind it, use what works from the front.
+    -- @function unit.behindRefused
+    -- @param[opt="target"] thisUnit The unit to check
+    -- @return boolean
+    unit.behindRefused = function(thisUnit)
+        return br.engines.cast:isBehindMistrusted(thisUnit or "target")
+    end
+
+    --- In front of the unit with a behind-only opener (Ravage, Shred, Ambush, Backstab): whether to wait for you to
+    -- step behind it. Stealthed: for as long as you keep moving; not stealthed: up to 4 sec. Over once you stand
+    -- still 1.5 sec, and never while the unit attacks you or the game has refused a behind cast on it. Once over it
+    -- stays over for that unit (unit.behindWaitRestart starts it again).
+    -- @function unit.behindWait
+    -- @param[opt="target"] thisUnit The unit to get behind
+    -- @return boolean True while the wait runs
+    -- @return boolean True on the call that starts a wait while you are on the move (for a debug line)
+    -- @usage if not unit.isBehind("target") and unit.behindWait("target") then return false end -- wait for Shred
+    unit.behindWait = function(thisUnit)
+        return br.functions.unit:isBehindWait(thisUnit or "target")
+    end
+
+    --- Start unit.behindWait's wait over (you left melee range, say)
+    -- @function unit.behindWaitRestart
+    -- @return nil
+    unit.behindWaitRestart = function()
+        return br.functions.unit:restartBehindWait()
+    end
+
     --- Check if a unit is behind another unit
     -- @function unit.isBehind
     -- @param thisUnit The unit being checked for facing (typically the target), defaults to "target" if nil
@@ -791,6 +869,17 @@ br.api.build.unit = function(api)
         return br.functions.combat:getOoCTime()
     end
 
+    --- Check if a target is out of melee reach (up on a ledge or pillar): in combat, 8-30 yd away and 4+ yd above or
+    -- below you, after 3 sec of you moving without getting a yard closer while it stands still
+    -- @function unit.outOfReach
+    -- @param thisUnit The unit to check
+    -- @return number|nil Its distance while out of reach, else nil
+    -- @return number|nil The height gap
+    -- @usage local dist = unit.outOfReach("target")
+    unit.outOfReach = function(thisUnit)
+        return br.functions.unit:isOutOfReach(thisUnit)
+    end
+
     --- Check if player is outdoors
     -- @function unit.outdoors
     -- @return boolean True if player is outdoors
@@ -970,6 +1059,17 @@ br.api.build.unit = function(api)
     -- @usage local untilNext, speed, last = unit.swing("ranged")
     unit.swing = function(hand)
         return br.functions.unit:getSwing(hand)
+    end
+
+    --- Whether the unit takes damage over time from anyone (a tick in the combat log in the last 3.5 s).
+    -- Crowd control that damage breaks (sleep, polymorph, sap, trap) would break at once. A DoT that
+    -- hasn't ticked yet isn't seen: check your own fresh DoTs too.
+    -- @function unit.takingDotDamage
+    -- @param thisUnit The unit to check, defaults to "target" if nil
+    -- @return boolean True while DoTs tick on it
+    -- @usage if not unit.takingDotDamage(thisUnit) then cast.hibernate(thisUnit) end
+    unit.takingDotDamage = function(thisUnit)
+        return br.functions.unit:takingDotDamage(thisUnit or "target")
     end
 
     --- Get the current target of a unit

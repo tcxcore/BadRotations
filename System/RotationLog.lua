@@ -147,6 +147,22 @@ local function combatTime()
 	return combat and combat.getCombatTime and combat:getCombatTime() or 0
 end
 
+-- The unit's GUID, or its handle where the game keeps the GUID secret (both unique while the unit lives)
+local function unitID(unit)
+	local guid = br.game.UnitGUID(unit)
+	if guid ~= nil and br.functions.misc:canUseValue(guid) then return guid end
+	return tostring(unit)
+end
+
+-- Combo points at the send: on the unit (power:getPower, the holder read) and in all. nil for classes without them.
+local function comboNote(unit)
+	local max = br.game.UnitPowerMax("player", 4)
+	if not br.functions.misc:canUseValue(max) or max == 0 then return nil end
+	local on, all = br.functions.power:getPower(unit, 4), br.game.UnitPower("player", 4)
+	if not (br.functions.misc:canUseValue(on) and br.functions.misc:canUseValue(all)) then return nil end
+	return ("CP %d/%d"):format(on, all)
+end
+
 --- A spell BR just sent (System/Engines/Cast/Helpers.lua; Dispatch.lua for pet abilities).
 -- spellID is nil for a send by name. how: the way it was sent when that isn't the usual one
 -- ("by ID", "by name with rank"), shown on its row.
@@ -156,6 +172,15 @@ function rotation:sent(spellID, spellName, unit, how)
 	local target = unit == "player" and "self" or unitName(unit)
 	local entry = { n = sent, spellID = spellID, name = log.printable(spellName), target = target,
 		at = GetTime(), combat = combatTime(), site = rotation.site(), fight = fight, how = how }
+	if unit ~= nil and unit ~= "player" and br.functions and br.game.UnitExists(unit) then
+		entry.unitID, entry.combo = unitID(unit), comboNote(unit)
+		-- the units each name stood for this fight: rows tag the unit once two share its name
+		if fight and target then
+			local ids = fight.unitIDs[target] or {}
+			fight.unitIDs[target] = ids
+			if not ids[entry.unitID] then ids[entry.unitID], ids.n = true, (ids.n or 0) + 1 end
+		end
+	end
 	pending[#pending + 1] = entry
 	awaiting[#awaiting + 1] = entry
 	tally(fight, "sent", entry)
@@ -202,11 +227,15 @@ local function addRow(entry, result, kind, countAs, why)
 	local who = entry.who or (entry.n and ("#" .. entry.n)) or "you"
 	local time = ("%6.1fs"):format(entry.combat or 0)
 	local spell = (entry.label or entry.name) .. (entry.how and (" (" .. entry.how .. ")") or "")
-	local plain = ("%s %s  %s%s  %s%s"):format(who, time, spell, entry.target and (" → " .. entry.target) or "",
+	local ids = entry.fight and entry.target and entry.fight.unitIDs[entry.target]
+	local tag = (ids and ids.n > 1) and (" #" .. entry.unitID:sub(-4)) or ""
+	local combo = entry.combo and ("  [" .. entry.combo .. "]") or ""
+	local shown = entry.target and (entry.target .. tag .. combo)
+	local plain = ("%s %s  %s%s  %s%s"):format(who, time, spell, shown and (" → " .. shown) or "",
 		result, entry.site and ("  (" .. entry.site .. ")") or "")
 	local colored = ("%s %s  %s%s  %s%s"):format(
 		((entry.n or entry.who) and c.muted or br.ui.colors.class) .. who .. "|r", c.muted .. time .. "|r",
-		c.text .. spell .. "|r", entry.target and (c.muted .. " → |r" .. log.highlight(entry.target)) or "",
+		c.text .. spell .. "|r", shown and (c.muted .. " → |r" .. log.highlight(shown)) or "",
 		c[kind] .. result .. "|r", entry.site and (c.muted .. "  (" .. entry.site .. ")|r") or "")
 	tally(entry.fight or fight, countAs, entry, why)
 	addLine(plain, colored)
@@ -235,12 +264,39 @@ local function divider(text)
 	addLine("— " .. text .. " —", log.colors.muted .. "— |r" .. log.colors.text .. text .. "|r" .. log.colors.muted .. " —|r")
 end
 
+-- The send a cast event is about: the oldest waiting one for that spell, by ID or by name (a send by
+-- name has no ID, and can come back as another rank)
+local function findAwaiting(spellID)
+	local name
+	for i = 1, #awaiting do
+		local entry = awaiting[i]
+		if entry.spellID ~= nil and entry.spellID == spellID then return i end
+		name = name or log.printable(br.functions.spell:getName(spellID) or "")
+		if entry.name == name then return i end
+	end
+end
+
+-- The red error just before a failed cast: its reason
+local function recentError()
+	return lastError and GetTime() - lastErrorAt <= ERROR_WAIT and lastError or nil
+end
+
+-- The cast system's own word that a send started nothing (Dispatch.lua "Cast Failed")
+local SEND_FAILED = "CAST_FAILED"
+
 --- A spell the cast system refused (Gates.lua recordRefusal). One row per spell and reason: again
 -- only after the spell was sent or refused for something else. Called for every refusal, so the
 -- repeat check comes first and is cheap.
 -- lasting: a refusal that holds until the profile is fixed (a cone/rect cast without its shape):
 -- shown once a session rather than again every fight
 function rotation:refused(spellID, spellName, reason, detail, lasting)
+	-- A send that started nothing is that send's own row, failed: not a refusal row beside a "no answer" one
+	-- (2026-11-18: War Stomp "Can't do that while moving" counted as 1 refused + 1 no answer, three times)
+	local i = reason == SEND_FAILED and findAwaiting(spellID)
+	if i then
+		local why = recentError()
+		return addRow(tremove(awaiting, i), "failed" .. (why and (": " .. why) or ""), "error", "failed", why)
+	end
 	local shown = refusedShown[spellID]
 	if shown and shown.reason == reason then return end
 	local name = log.printable(spellName)
@@ -350,7 +406,7 @@ end
 local function startFight()
 	closeFight() -- a fight that ended moments ago gets its summary first
 	fights = fights + 1
-	fight = { n = fights, startedAt = GetTime(), sites = {}, siteOrder = {}, checked = {}, checkedOrder = {}, sentNames = {} }
+	fight = { n = fights, startedAt = GetTime(), sites = {}, siteOrder = {}, checked = {}, checkedOrder = {}, sentNames = {}, unitIDs = {} }
 	for id, shown in pairs(refusedShown) do
 		if not shown.lasting then refusedShown[id] = nil end
 	end
@@ -384,18 +440,6 @@ function rotation:endTick()
 		wipe(pending)
 	end
 	expireAnswers(GetTime())
-end
-
--- The send a cast event is about: the oldest waiting one for that spell, by ID or by name (a send by
--- name has no ID, and can come back as another rank)
-local function findAwaiting(spellID)
-	local name
-	for i = 1, #awaiting do
-		local entry = awaiting[i]
-		if entry.spellID ~= nil and entry.spellID == spellID then return i end
-		name = name or log.printable(br.functions.spell:getName(spellID) or "")
-		if entry.name == name then return i end
-	end
 end
 
 -- Spells of the player's that aren't casts worth a row: auto attack, auto shot / wand
@@ -436,7 +480,7 @@ local function onEvent(event, a, b, c)
 		local result = event == "UNIT_SPELLCAST_CHANNEL_START" and "channelling" or "done"
 		addRow(entry, result, "success", entry.n and result or "you")
 	elseif entry ~= nil then
-		local why = lastError and GetTime() - lastErrorAt <= ERROR_WAIT and lastError or nil
+		local why = recentError()
 		local reason = why and (": " .. why) or ""
 		if event == "UNIT_SPELLCAST_INTERRUPTED" then
 			addRow(entry, "interrupted" .. reason, "warning", "interrupted", why)

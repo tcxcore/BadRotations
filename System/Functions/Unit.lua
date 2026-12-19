@@ -6,7 +6,6 @@ local unit = br.functions.unit
 -- flee delay is 7 s; a fleeing mob runs until it finds help or the timer ends)
 local fleeEmoteAt = {}
 local FLEE_TIME = 10
-unit.isDisarmed = false
 
 -- Creature types, by the ID UnitCreatureType returns as its second value. Clients that return only the
 -- (localized) name are matched by these names instead.
@@ -50,7 +49,7 @@ local autoAttacking = false
 -- StartAttacks in 0.3 s at 88 ms latency). Sent while the player casts, the swing waits for the
 -- cast's end, and so does the game's answer: the wait counts from there (2026-10-26 21:30: every
 -- start sent behind a Lightning Bolt went out twice, 0.3 s apart).
-local attackSentAt, attackSentGUID = -math.huge, nil
+local attackSentAt, attackSentGUID, attackSentUnit = -math.huge, nil, nil
 
 -- When the player's target last changed (PLAYER_TARGET_CHANGED, Readers/common.lua)
 local targetChangedAt = 0
@@ -230,7 +229,8 @@ local CAST_ON_GROUP = 5
 -- The first unit a "cast on" choice allows for a helpful spell: you first, then the choice's unit, or for the group
 -- its members in the healing engine's order (lowest health first; members whose role is in opts.roles before the
 -- rest, in that order). Each must pass canHelp, needs(unit) (does it want the spell) and able(unit) (can it take
--- the spell now: cast.able.<spell>, which judges range and sight). A unit that fails is passed over for the next,
+-- the spell now: cast.able.<spell>, which judges range and sight), and never a PvP-flagged player while you aren't
+-- flagged (helpFlagsPvP). A unit that fails is passed over for the next,
 -- so one dead or out-of-sight member doesn't hold up the rest. nil when none qualifies.
 -- opts (optional): self = false leaves you out, others = false keeps it to you (say, a key option not held),
 -- roles = { "TANK", ... }, dead = true picks dead players to resurrect instead of living ones (canRes).
@@ -238,7 +238,8 @@ local CAST_ON_GROUP = 5
 function unit:getCastOnUnit(choice, needs, able, opts)
 	local canCast = (opts ~= nil and opts.dead) and unit.canRes or unit.canHelp
 	local function fits(thisUnit)
-		return canCast(unit, thisUnit) and (needs == nil or needs(thisUnit)) and (able == nil or able(thisUnit))
+		return canCast(unit, thisUnit) and not unit:helpFlagsPvP(thisUnit)
+			and (needs == nil or needs(thisUnit)) and (able == nil or able(thisUnit))
 	end
 	if (opts == nil or opts.self ~= false) and fits("player") then return "player" end
 	if opts ~= nil and opts.others == false then return nil end
@@ -486,6 +487,9 @@ function unit:getGUID(thisUnit)
 	return targetGUID, nShortHand
 end
 
+-- Health in percent; a friend's counts your heals on their way with Incoming Heals. Not the healing engine's
+-- friend[i].hp: that is its sort order (tank priority, absorbs, 250 for "don't heal"), so a bear tanking solo
+-- at 64% read 59 and a member not to be healed 250% (2026-11-16 audit).
 -- if br.functions.unit:getHP("player") then
 function unit:getHP(Unit)
 	if br.functions.unit:GetObjectExists(Unit) then
@@ -493,13 +497,6 @@ function unit:getHP(Unit)
 			return 100 * (br.game.UnitHealth(Unit) / br.game.UnitHealthMax(Unit))
 		else
 			if not br.functions.unit:GetUnitIsDeadOrGhost(Unit) and br.functions.unit:GetUnitIsVisible(Unit) then
-				for i = 1, #br.engines.healingEngine.friend do
-					if br.engines.healingEngine.friend[i] then
-						if br.engines.healingEngine.friend[i].guidsh == string.sub(br.game.UnitGUID(Unit), -5) then
-							return br.engines.healingEngine.friend[i].hp
-						end
-					end
-				end
 				if br.functions.misc:getOptionCheck("Incoming Heals") == true and br.game.UnitGetIncomingHeals(Unit, "player") ~= nil then
 					return 100 * (br.game.UnitHealth(Unit) + br.game.UnitGetIncomingHeals(Unit, "player")) /
 					br.game.UnitHealthMax(Unit)
@@ -512,15 +509,17 @@ function unit:getHP(Unit)
 	return 0
 end
 
+-- The member the healing engine ranks lowest (its sort order, friend[i].hp) within range yards; you without one
 function unit:getLowestUnit(range)
 	local lowestUnit = "player"
-	local lowestHP = br.functions.unit:getHP("player")
+	local lowestHP = math.huge
 	if range == nil then range = 40 end
 	if br ~= nil and br.engines.healingEngine.friend ~= nil then
 		for i = 1, #br.engines.healingEngine.friend do
-			local thisUnit = br.engines.healingEngine.friend[i].unit
+			local member = br.engines.healingEngine.friend[i]
+			local thisUnit = member.unit
 			local thisDist = br.functions.range:getDistance(thisUnit)
-			local thisHp = br.functions.unit:getHP(thisUnit)
+			local thisHp = member.hp or 0
 			if thisDist < range and thisHp < lowestHP and thisHp > 0 then
 				lowestUnit = thisUnit
 				lowestHP = thisHp
@@ -730,6 +729,14 @@ end
 
 function unit:isAutoAttacking() return autoAttacking end
 
+-- True while auto attack is on and the unit it swings at is in melee: the unit BR started it on (the melee pick,
+-- your target or not), else your target (2026-11-21: 17 s of swings at the pick scored idle, the target had fled)
+function unit:isSwinging()
+	if not autoAttacking then return false end
+	local at = attackSentGUID ~= nil and br.game.UnitGUID(attackSentUnit) == attackSentGUID and attackSentUnit or "target"
+	return br.game.UnitExists(at) and br.functions.range:getDistance(at) < 5
+end
+
 -- When BR last sent a start of auto attack, and at whom (GUID): kept as sent, unlike attackSentAt, which the
 -- game's answer clears; so an auto attack that comes on can be told BR's from the player's own
 local lastStartAt, lastStartGUID = -math.huge, nil
@@ -789,6 +796,23 @@ function unit:isChased(radius)
 		if unit:isFleeingFrom("player", nearby[i]) then return true end
 	end
 	return false
+end
+
+-- True while the gap from the player to thisUnit shrinks from one ask to the next (you closing in, or it coming at
+-- you); asks within the same frame get the first answer. Keeps the last gap per GUID (forgets all past 200).
+-- if br.functions.unit:isClosing("target") then
+local closingGaps = { n = 0 }
+function unit:isClosing(thisUnit)
+	local guid = unit:getUnitGUID(thisUnit)
+	if guid == nil then return false end
+	if closingGaps.n > 200 then closingGaps = { n = 0 } end
+	local now, dist = br.game.GetTime(), br.functions.range:getDistance("player", thisUnit) or 99
+	local last = closingGaps[guid]
+	if last ~= nil and last.at == now then return last.closing end
+	if last == nil then closingGaps.n = closingGaps.n + 1 end
+	local closing = last ~= nil and now - last.at < 1 and dist < last.dist - 0.05
+	closingGaps[guid] = { dist = dist, at = now, closing = closing }
+	return closing
 end
 
 -- True when the unit is of that creature type: "beast", "dragonkin", "demon", "elemental", "undead",
@@ -888,15 +912,27 @@ end
 -- apart by your combo points: one that hits builds or spends them (an immune Rake still hits for its damage and
 -- gives its point, an immune Rip spends them), one avoided leaves them as they were at the send, and doesn't count
 -- (2026-11-14: five avoided against Giant Plains Creepers a few levels up, all with combo points unchanged, marked
--- a mob Rake and Rip landed on in between). Rage bleeds (Lacerate) have no such sign and count as before. Marks are kept across
+-- a mob Rake and Rip landed on in between). At full combo points a builder can't show its point, so unchanged points
+-- say nothing there and the cast counts (2026-11-16, Stone Fury, an elemental: twelve bleeds in one fight, never
+-- marked; Rakes at 5 points and every Rip read as avoided. An immune Rip did NOT spend its points on Forever, so below
+-- full points it still reads as avoided: the Energy at the send is in the BLEED line to settle that by the refund).
+-- Rage bleeds (Lacerate) have no such sign and count as before. Where BR reads the combat log, its word on the
+-- bleed comes first (unit:noteBleedLog). The log names every dodge, parry and miss (SPELL_MISSED), so a bleed it
+-- shows going out (SPELL_CAST_SUCCESS) with no miss, and no debuff at the look, was refused by the mob: the NPC ID is
+-- marked at once, as on a miss it calls IMMUNE. (2026-11-18, Elemental Slave: a Rake there logs its cast and its
+-- damage and nothing about the bleed.) Any other miss is avoided, not counted.
+-- A mob's passing immunity to everything (a shield, a phase) would mark it too: such a unit belongs in
+-- br.lists.noTouchUnits, which keeps it out of targeting while that lasts.
+-- Marks are kept across
 -- sessions in Settings/<Flavour>/BleedImmune.lua (a fact about the mob, not your character); delete the file
 -- to start over.
-local BLEED_CHECK_AFTER, BLEED_SEND_WINDOW, BLEED_IMMUNE_AFTER = 0.6, 1.0, 5
+local BLEED_CHECK_AFTER, BLEED_SEND_WINDOW, BLEED_IMMUNE_AFTER, BLEED_DEATH_WAIT = 0.6, 1.0, 5, 0.5
 local BLEED_FILE = "BleedImmune"
 local bleedNames, bleedNamesFor -- [ability name] = its debuff's name; the spell table it was built from
 local bleedPending = {}         -- { debuffName, spellName, guid, npcID, name, at, energy, combo, comboSent, byEnergy }
-local bleedSent                 -- { spellID, at, combo }: your combo points when the game took your last spell
+local bleedSent                 -- { spellID, at, combo, energy }: your combo points and Energy when the game took your last spell
 local bleedMisses = {}          -- [npcID] = misses in a row
+local bleedLog = {}             -- [unit GUID] = { spellName, at, miss }: the combat log on your last bleed at it (miss: its type, nil none)
 local bleedImmune               -- [npcID] = true; read from the file on first use
 
 -- The marks, read from this flavour's file the first time they're needed
@@ -960,15 +996,33 @@ local function settleBleeds(now)
 			i = i + 1
 		else
 			table.remove(bleedPending, i)
+			local logged = entry.logged
+			if not entry.rechecked then
+				logged = bleedLog[entry.guid]
+				bleedLog[entry.guid] = nil
+				if logged and (logged.spellName ~= entry.spellName or now - logged.at > BLEED_CHECK_AFTER + BLEED_SEND_WINDOW) then logged = nil end
+			end
+			local logMiss = logged and logged.miss or nil
 			local obj = unit:getObjectFromGUID(entry.guid)
 			-- a unit gone or dead by now tells nothing (the debuff falls off with death)
-			if obj and unit:GetObjectExists(obj) and not unit:GetUnitIsDeadOrGhost(obj) then
-				local landed = br.functions.aura:findByName(entry.debuffName, obj, "HARMFUL|PLAYER") ~= nil
+			local alive = obj and unit:GetObjectExists(obj) and not unit:GetUnitIsDeadOrGhost(obj)
+			local landed = alive and br.functions.aura:findByName(entry.debuffName, obj, "HARMFUL|PLAYER") ~= nil
+			if alive and not landed and not entry.rechecked then
+				-- no debuff: look again a moment later, so a mob dying right after (debuff gone, death not seen yet) isn't counted
+				entry.rechecked, entry.logged, entry.at = true, logged, now + BLEED_DEATH_WAIT
+				bleedPending[#bleedPending + 1] = entry
+				br.game.C_Timer.After(BLEED_DEATH_WAIT, function() settleBleeds(br.game.GetTime()) end)
+			elseif alive then
 				local npcID, marks = entry.npcID, bleedMarks()
 				local note = br.debug.cast and br.debug.cast.noteBleed
 				local energy, combo = bleedPower()
-				local power = (" | Energy %s -> %s, combo points %s -> %s"):format(tostring(entry.energy), tostring(energy),
-					tostring(entry.comboSent or entry.combo), tostring(combo))
+				local power = (" | Energy %s -> %s, combo points %s -> %s (Energy at the send %s)"):format(tostring(entry.energy),
+					tostring(energy), tostring(entry.comboSent or entry.combo), tostring(combo), tostring(entry.energySent))
+					.. (logged and (", combat log: " .. (logMiss or "went out, no miss")) or "")
+				-- unchanged combo points mean "avoided" only where a hit would have changed them
+				local comboMax = br.game.UnitPowerMax("player", 4)
+				comboMax = br.functions.misc:canUseValue(comboMax) and br.functions.misc:plainNumber(comboMax) or 5
+				if comboMax == nil or comboMax <= 0 then comboMax = 5 end
 				if landed then
 					if marks[npcID] then
 						marks[npcID] = nil
@@ -976,7 +1030,22 @@ local function settleBleeds(now)
 						if note then br.debug.cast:noteBleed(entry.name, npcID, entry.spellName, "landed: no longer counted bleed-immune" .. power) end
 					end
 					bleedMisses[npcID] = 0
-				elseif entry.byEnergy and entry.comboSent ~= nil and combo ~= nil and combo == entry.comboSent then
+				elseif logged and (logMiss == nil or logMiss == "IMMUNE") then
+					bleedMisses[npcID] = BLEED_IMMUNE_AFTER
+					if not marks[npcID] then
+						marks[npcID] = true
+						saveBleedMarks()
+					end
+					if note then br.debug.cast:noteBleed(entry.name, npcID, entry.spellName, ("no %s after it and the combat log has %s: counted bleed-immune (kept in Settings)")
+						:format(entry.debuffName, logMiss and "it immune" or "no miss") .. power) end
+				elseif logMiss then
+					if note then
+						br.debug.cast:noteBleed(entry.name, npcID, entry.spellName, ("the combat log says %s: avoided, not counted (%d in a row)")
+							:format(logMiss, bleedMisses[npcID] or 0) .. power)
+					end
+				elseif entry.byEnergy and entry.comboSent ~= nil and combo ~= nil and combo == entry.comboSent
+					and entry.comboSent < comboMax
+				then
 					-- it didn't hit (dodged, parried or missed): says nothing about the mob, so the count stays
 					if note then
 						br.debug.cast:noteBleed(entry.name, npcID, entry.spellName, ("no %s after it, combo points unchanged since the send: avoided, not counted (%d in a row)")
@@ -1017,7 +1086,9 @@ local function noteBleedSucceeded(spellID)
 	if not npcID or npcID == 0 then return end
 	local energy, combo = bleedPower()
 	-- your combo points when the game took it (UNIT_SPELLCAST_SENT), and whether it costs Energy (combo points tell)
-	local comboSent = bleedSent and bleedSent.spellID == spellID and now - bleedSent.at <= BLEED_SEND_WINDOW and bleedSent.combo or nil
+	local sentNow = bleedSent and bleedSent.spellID == spellID and now - bleedSent.at <= BLEED_SEND_WINDOW
+	local comboSent = sentNow and bleedSent.combo or nil
+	local energySent = sentNow and bleedSent.energy or nil
 	local byEnergy = false
 	local costs = br.game.C_Spell.GetSpellPowerCost and br.game.C_Spell.GetSpellPowerCost(spellID)
 	for _, c in ipairs(type(costs) == "table" and costs or {}) do
@@ -1025,7 +1096,7 @@ local function noteBleedSucceeded(spellID)
 	end
 	bleedPending[#bleedPending + 1] = { debuffName = debuffName, spellName = spellName, guid = sentGUID,
 		npcID = npcID, name = br.game.UnitName(obj), at = now + BLEED_CHECK_AFTER, energy = energy, combo = combo,
-		comboSent = comboSent, byEnergy = byEnergy }
+		comboSent = comboSent, energySent = energySent, byEnergy = byEnergy }
 	-- looked at on time, not when next asked: a bleed that landed may have run out by then
 	br.game.C_Timer.After(BLEED_CHECK_AFTER, function() settleBleeds(br.game.GetTime()) end)
 end
@@ -1034,9 +1105,21 @@ br.engines.cast:onPlayerCast({ "UNIT_SPELLCAST_SUCCEEDED" }, function(_, _, _, s
 -- SENT is (unit, target, castGUID, spellID): your combo points before the spell, for the bleed look
 br.engines.cast:onPlayerCast({ "UNIT_SPELLCAST_SENT" }, function(_, _, _, _, spellID)
 	if spellID == nil or not br.functions.misc:canUseValue(spellID) then return end
-	local _, combo = bleedPower()
-	bleedSent = { spellID = spellID, at = br.game.GetTime(), combo = combo }
+	local energy, combo = bleedPower()
+	bleedSent = { spellID = spellID, at = br.game.GetTime(), combo = combo, energy = energy }
 end)
+
+--- The combat log on a spell of yours at destGUID (Readers/combatlog), kept for the bleed look when the spell is one
+--- of your bleeds: it went out (missType nil, SPELL_CAST_SUCCESS) or missed (SPELL_MISSED's type; it follows the cast).
+function unit:noteBleedLog(destGUID, spellName, missType)
+	local misc = br.functions.misc
+	if destGUID == nil or spellName == nil then return end
+	if not (misc:canUseValue(destGUID) and misc:canUseValue(spellName) and misc:canUseValue(missType)) then return end
+	if not currentBleedNames()[spellName] then return end
+	local now, was = br.game.GetTime(), bleedLog[destGUID]
+	if missType == nil and was and was.spellName == spellName and now - was.at < 0.1 then return end -- its miss came first
+	bleedLog[destGUID] = { spellName = spellName, at = now, miss = missType }
+end
 
 --- True when thisUnit's kind of mob (NPC ID) took BLEED_IMMUNE_AFTER of your bleeds in a row without the
 --- bleed showing (learned, and kept across sessions): the profile skips bleeds on it.
@@ -1086,6 +1169,86 @@ function unit:isFleeingFrom(thisUnit, fromUnit)
 	return unit:getFacing(thisUnit, fromUnit) == false and unit:getFacing(fromUnit, thisUnit) == true
 end
 
+-- A wait not asked about for this long was cut off (the caller had something else to do): it starts over
+local WAIT_GAP = 1
+-- Farthest a melee player still finishes a fleeing or out-of-reach target from range (Wrath, Moonfire, a bow)
+local REACH_MAX = 30
+
+-- A target fleeing at low health runs at your speed, so a melee player can't catch it. True once thisUnit has fled
+-- out of melee for FLEE_WAIT seconds within REACH_MAX yards, and from then on until it dies, stops fleeing in melee
+-- range, or another unit is asked about; the second result is true while the wait runs. Tracks one unit at a time.
+-- local gone, waiting = br.functions.unit:isFleeingAway("target")
+local FLEE_WAIT = 2
+local fleeWait
+function unit:isFleeingAway(thisUnit)
+	local guid = br.functions.combat:isInCombat("player") and unit:GetUnitExists(thisUnit)
+		and not unit:GetUnitIsDeadOrGhost(thisUnit) and unit:getUnitGUID(thisUnit) or nil
+	local f = fleeWait
+	if guid == nil then
+		fleeWait = nil
+		return false, false
+	end
+	if f ~= nil and f.guid == guid and f.out then return true, false end
+	local dist = br.functions.range:getDistance("player", thisUnit)
+	if unit:isFleeing(thisUnit) ~= "flee" or dist < 5 or dist > REACH_MAX then
+		fleeWait = nil
+		return false, false
+	end
+	local now = br.game.GetTime()
+	if f == nil or f.guid ~= guid or now - f.last > WAIT_GAP then
+		fleeWait = { guid = guid, since = now, last = now }
+		return false, true
+	end
+	f.last = now
+	f.out = now - f.since >= FLEE_WAIT
+	return f.out, not f.out
+end
+
+-- Start isFleeingAway's wait over (you got into reach some other way, a charge say)
+function unit:restartFleeingAway()
+	fleeWait = nil
+end
+
+-- In front of thisUnit with a behind-only opener (Ravage, Shred, Ambush, Backstab): time to step behind it. True while
+-- the wait runs: stealthed, for as long as you keep moving (getting behind can mean walking around a pack); not
+-- stealthed, up to BEHIND_WAIT seconds. Over once you have stood still BEHIND_STILL seconds, and never while thisUnit
+-- attacks you or the game has refused a behind cast on it (no spot to wait for). Over stays over for that unit; another
+-- unit starts a new wait. The second result is true on the call that starts one while you are on the move.
+-- local waiting, started = br.functions.unit:isBehindWait("target")
+local BEHIND_WAIT, BEHIND_STILL = 4, 1.5
+local behindWait
+function unit:isBehindWait(thisUnit)
+	local victim = br.game.UnitTarget(thisUnit)
+	if victim ~= nil and br.game.UnitIsUnit(victim, "player") then return false, false end
+	if br.engines.cast:isBehindMistrusted(thisUnit) then return false, false end
+	local guid, now = unit:getUnitGUID(thisUnit), br.game.GetTime()
+	local w, started = behindWait, false
+	if w == nil or w.guid ~= guid then
+		w = { guid = guid, since = now }
+		behindWait = w
+		started = br.functions.misc:getStandingTime() <= BEHIND_STILL
+	end
+	if not w.over then
+		local stealthed = br.game.IsStealthed ~= nil and br.game.IsStealthed() == true
+		w.over = (not stealthed and now - w.since > BEHIND_WAIT) or br.functions.misc:getStandingTime() > BEHIND_STILL
+	end
+	return not w.over, started
+end
+
+-- Start isBehindWait's wait over (you left melee range, say: the time to get behind starts again on reaching it)
+function unit:restartBehindWait()
+	behindWait = nil
+end
+
+-- True for a unit not worth an ability: a totem, or anything one average white hit kills (a ward can be Mechanical,
+-- so health, not type). The auto attack takes it.
+-- if not br.functions.unit:isFodder("target") then
+function unit:isFodder(thisUnit)
+	if br.engines.enemiesEngineFunctions:isTotem(thisUnit) then return true end
+	local maxHealth = unit:getHealthMax(thisUnit)
+	return type(maxHealth) == "number" and maxHealth > 0 and maxHealth <= unit:getWeaponDamage("player")
+end
+
 -- True while the player is in a party or raid
 function unit:isInGroup()
 	return br.game.IsInGroup() == true
@@ -1103,6 +1266,42 @@ function unit:isNotSelectable(thisUnit)
 	if not (flag and br.game.UnitFlags) then return false end
 	local flags = br.game.UnitFlags(thisUnit)
 	return type(flags) == "number" and br.game.bit.band(flags, flag) ~= 0
+end
+
+-- A target a melee player can't get to (up on a ledge or pillar): in combat, beyond REACH_BACK yards and REACH_UP
+-- yards above or below you, after REACH_WAIT seconds of you moving without the gap closing by a yard while it stands
+-- still. Holds until it comes within REACH_BACK, flees, goes beyond REACH_MAX or another unit is asked about. Returns
+-- the distance and the height gap while out of reach, else nil. Tracks one unit at a time.
+-- local dist, rise = br.functions.unit:isOutOfReach("target")
+local REACH_WAIT, REACH_BACK, REACH_UP = 3, 8, 4
+local reachWait
+function unit:isOutOfReach(thisUnit)
+	local guid = br.functions.combat:isInCombat("player") and unit:GetUnitExists(thisUnit) and unit:getUnitGUID(thisUnit) or nil
+	local dist = guid and br.functions.range:getDistance("player", thisUnit)
+	if dist == nil or dist < REACH_BACK or dist > REACH_MAX or unit:isFleeing(thisUnit) then
+		reachWait = nil
+		return nil
+	end
+	local now, r = br.game.GetTime(), reachWait
+	if r == nil or r.guid ~= guid then
+		reachWait = { guid = guid, best = dist, tried = 0, last = now }
+		return nil
+	end
+	if not r.out then
+		if now - r.last > WAIT_GAP then r.best, r.tried, r.last = dist, 0, now end
+		local _, _, pz = unit:GetObjectPosition("player")
+		local _, _, tz = unit:GetObjectPosition(thisUnit)
+		local rise = pz and tz and math.abs(tz - pz) or 0
+		if dist < r.best - 1 or rise < REACH_UP or br.functions.misc:isMoving(thisUnit) then
+			-- closing in, on level ground, or it's moving (coming round to you): the wait starts over from here
+			r.best, r.tried = dist, 0
+		elseif br.functions.misc:isMoving("player") then
+			r.tried = r.tried + (now - r.last)
+		end
+		r.last, r.rise = now, rise
+		r.out = r.tried >= REACH_WAIT
+	end
+	return r.out and dist or nil, r.rise
 end
 
 function unit:isOnTaxi(Unit)
@@ -1187,6 +1386,9 @@ end
 --- The combat log reader: an attack of yours on guid came back "EVADE"
 function unit:noteEvade(guid, name)
 	if guid == nil then return end
+	local now = br.game.GetTime()
+	-- marks run out when asked about; one never asked about again (killed, left behind) goes here
+	for g, mark in pairs(evading) do if g ~= guid and now >= mark.until_ then evading[g] = nil end end
 	local first = evading[guid] == nil
 	local x, y = br.game.ObjectPosition("player")
 	evading[guid] = { until_ = br.game.GetTime() + EVADE_MARK, x = x, y = y }
@@ -1219,7 +1421,12 @@ function unit:noteFleeEmote(text, guid, name)
 		end
 		guid = best and br.game.UnitGUID(best)
 	end
-	if guid then fleeEmoteAt[guid] = br.game.GetTime() end
+	if guid then
+		local now = br.game.GetTime()
+		-- (isFleeing clears one only while the unit lives: a fled mob killed stayed for the session)
+		for g, at in pairs(fleeEmoteAt) do if now - at > FLEE_TIME then fleeEmoteAt[g] = nil end end
+		fleeEmoteAt[guid] = now
+	end
 end
 
 function unit:isFormCancelPending()
@@ -1250,6 +1457,14 @@ function unit:pvpBothFlagged(thisUnit)
 	local isPvP, ffa = br.game.UnitIsPVP, br.game.UnitIsPVPFreeForAll
 	if isPvP and isPvP("player") and isPvP(thisUnit) then return true end
 	return (ffa and ffa("player") and ffa(thisUnit)) and true or false
+end
+
+-- True when a helpful spell on thisUnit would PvP flag you: it is flagged and you aren't (the user's rule,
+-- 2026-11-16: never get flagged by buffing someone). False when the client doesn't say.
+-- if not br.functions.unit:helpFlagsPvP("target") then
+function unit:helpFlagsPvP(thisUnit)
+	local isPvP = br.game.UnitIsPVP
+	return isPvP ~= nil and not isPvP("player") and isPvP(thisUnit) and true or false
 end
 
 function unit:isInAggroRange(thisUnit, offset, hostileOnly)
@@ -1414,7 +1629,7 @@ function unit:startAttack(thisUnit)
 	if br.engines.cast:getCastTimeRemain("player") > 0 then return false end
 	local _, _, sentAt = br.engines.cast:getLastSend()
 	if sentAt and now - sentAt < br.functions.misc:getRoundTripHold() then return false end
-	attackSentAt, attackSentGUID = now, guid
+	attackSentAt, attackSentGUID, attackSentUnit = now, guid, thisUnit or "target"
 	lastStartAt, lastStartGUID = now, guid
 	br.engines.cast:noteAction()
 	br.game.StartAttack(thisUnit)
@@ -1424,6 +1639,32 @@ end
 
 function unit:stopAttack()
 	return br.game.StopAttack()
+end
+
+-- Damage over time on a unit from anyone: the combat log reader notes each SPELL_PERIODIC_DAMAGE tick
+-- (unit:noteDotTick). DOT_WINDOW covers the 3 s between most DoT ticks. GUID -> time of the last tick.
+-- shortcut: a DoT that hasn't ticked yet isn't seen; profiles check their own fresh DoTs for that gap.
+local DOT_WINDOW = 3.5
+local dotTicks = {}
+
+--- True while thisUnit takes damage over time (a tick in the last 3.5 s): sleeps, polymorphs and other
+-- crowd control that damage breaks would break at once (2026-11-27: Hibernate on a mob with Rip and Rake)
+function unit:takingDotDamage(thisUnit)
+	if next(dotTicks) == nil or thisUnit == nil then return false end
+	local guid = br.game.UnitGUID(thisUnit)
+	local at = guid and dotTicks[guid]
+	return at ~= nil and br.game.GetTime() - at <= DOT_WINDOW
+end
+
+--- The combat log reader: a damage-over-time tick landed on guid
+function unit:noteDotTick(guid)
+	if guid == nil or guid == "" then return end
+	local now = br.game.GetTime()
+	-- a new unit sweeps out the old ticks, so killed or left-behind units don't pile up
+	if dotTicks[guid] == nil then
+		for g, at in pairs(dotTicks) do if now - at > DOT_WINDOW then dotTicks[g] = nil end end
+	end
+	dotTicks[guid] = now
 end
 
 -- True if the player's class uses mana (decided by class, so no secret power reads are needed).

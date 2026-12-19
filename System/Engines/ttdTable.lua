@@ -69,8 +69,9 @@ function br.engines.ttdTable:TTDRefresh(hpLimit)
 				if dura < MIN_SAMPLE then
 					ttd[object] = TTD_NEVER
 				else
-					-- 0 means the unit is at/below the requested HP threshold (dying now)
-					local adjustment = health[object] * (hpLimit / 100)
+					-- 0 means the unit is at/below the requested HP threshold (dying now). The threshold is a
+					-- share of its maximum health, not of its health when the clock started (mid-fight, mostly)
+					local adjustment = (br.game.UnitHealthMax(object) or 0) * (hpLimit / 100)
 					ttd[object] = math.max(0, currentHP - adjustment) / rate
 				end
 			end
@@ -171,7 +172,9 @@ function br.engines.ttdTable:getTTD(unit, hp)
 	if br.functions.misc:getOptionCheck("Enhanced Time to Die") then
 		local record = object and br.engines.enemiesEngine.records[object]
 		if record ~= nil then
-			record:unitTtd(hp)
+			-- (also a health sample); a percent asked for: the time to it (record.ttd is to 0% or the unit's rule)
+			local toPercent = record:unitTtd(hp)
+			if hp ~= nil then return toPercent end
 			-- Un-computed .ttd (nil) means "unknown", not "dying now" — return
 			-- TTD_NEVER so `ttd < N` checks don't misfire. unitTtd no longer
 			-- returns negatives (0 = dead/now, positive = estimate, 999 = unknown).
@@ -179,7 +182,8 @@ function br.engines.ttdTable:getTTD(unit, hp)
 		end
 		return TTD_NEVER -- not yet in the enemies cache: unknown, treat as not-soon-dying
 	end
-	if br.functions.unit:isDummy() then return 99 end
+	-- a dummy never dies: unknown, as with Enhanced Time to Die (was 99 for every unit while you targeted one)
+	if br.functions.unit:isDummy(unit) then return TTD_NEVER end -- (no unit: the target, as isDummy reads it)
 	-- TTDRefresh updates every enemy; values can't change within a frame, so do it once per frame.
 	-- It writes one shared table for its HP threshold, so a different threshold refreshes again.
 	local now = br.game.GetTime()

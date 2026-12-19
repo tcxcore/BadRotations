@@ -2,7 +2,8 @@ local _, br = ...
 ---@class br.functions.combat
 br.functions.combat = br.functions.combat or {}
 local combat = br.functions.combat
-local threatCache = {}
+local threatCache = {} -- object pointer -> { value, time } (0.1 s)
+local lastThreatSweep = 0
 
 local function threatSituation(friendlyUnit, enemyUnit)
 	if not br.game.UnitIsVisible(friendlyUnit) then
@@ -313,8 +314,13 @@ function combat:hasThreat(unit, playerUnit)
 	end
 
 	-- Per-unit cache for expensive threat computation (0.1s TTL)
+	-- keyed by the object: "target" after a retarget is another unit, and the sweep drops units gone a second
 	local _tcNow = br.game.GetTime()
-	local _tcEntry = threatCache[unit]
+	if _tcNow - lastThreatSweep > 1 then
+		lastThreatSweep = _tcNow
+		for k, v in pairs(threatCache) do if _tcNow - v.time > 0.5 then threatCache[k] = nil end end
+	end
+	local _tcEntry = unitPointer and threatCache[unitPointer]
 	if _tcEntry and (_tcNow - _tcEntry.time) < 0.1 then return _tcEntry.value end
 
 	if playerUnit == nil then
@@ -419,7 +425,7 @@ function combat:hasThreat(unit, playerUnit)
 		if br.functions.misc:isChecked("Threat Debug") then --and not br.functions.unit:GetObjectExists("target") then
 			br.log:say("Threat", "Player: " .. br.game.UnitName(playerUnit) .. " has threat with " .. br.game.UnitName(unit))
 		end
-		threatCache[unit] = { value = true, time = _tcNow }
+		if unitPointer then threatCache[unitPointer] = { value = true, time = _tcNow } end
 		return true
 	end
 	-- Party/Raid Threat Validation
@@ -432,7 +438,7 @@ function combat:hasThreat(unit, playerUnit)
 						br.log:say("Threat", "Party/Raid: " ..
 							br.game.UnitName(thisUnit) .. " has threat with " .. br.game.UnitName(unit))
 					end
-					threatCache[unit] = { value = true, time = _tcNow }
+					if unitPointer then threatCache[unitPointer] = { value = true, time = _tcNow } end
 					return true
 				end
 			end
@@ -440,66 +446,10 @@ function combat:hasThreat(unit, playerUnit)
 	end
 	-- Note: Fallback removed - the above checks should be sufficient to detect valid threats
 	-- without risking false positives from mobs fighting NPCs or other groups
-	threatCache[unit] = { value = false, time = _tcNow }
+	if unitPointer then threatCache[unitPointer] = { value = false, time = _tcNow } end
 	return false
 end
 
-function combat:isIncapacitated(spellID)
-	if not br.game.C_LossOfControl then return false end
-	-- Initialize tracking table if it doesn't exist
-	if not br.incapacitationTracker then
-		br.incapacitationTracker = {}
-	end
-
-	local event
-	local eventIndex = br.game.C_LossOfControl.GetActiveLossOfControlDataCount()
-	if eventIndex > 0 then
-		for i = 0, eventIndex do
-			event = br.game.C_LossOfControl.GetActiveLossOfControlData(i)
-			if event then
-				local eventType = event.locType
-				-- Only effects that stop this spell count (2026-11-09: any effect did, so a disarm or
-				-- a silence refused Claw too)
-				local canRegain = not (eventType and combat:controlBlocks(eventType, spellID))
-					or combat:canRegainControl(spellID, eventType)
-
-				-- If we cannot regain control (meaning we are incapacitated)
-				if not canRegain then
-					-- Create a unique key for this event type
-					local trackerKey = eventType .. "_" .. spellID
-
-					-- If this is a new incapacitation, record the start time
-					if not br.incapacitationTracker[trackerKey] then
-						br.incapacitationTracker[trackerKey] = br.game.GetTime()
-					end
-
-					-- Calculate time since incapacitation started
-					local timeSinceStart = br.game.GetTime() - br.incapacitationTracker[trackerKey]
-
-					-- Human-like delay: 0.15 to 0.45 seconds (base 0.3 +/- 0.15)
-					-- You can adjust this value or make it configurable
-					local reactionDelay = 0.15 + math.random() * 0.3
-
-					-- Only return true (we are incapacitated) if enough time has passed, with the effect's type
-					if timeSinceStart >= reactionDelay then
-						return true, eventType
-					else
-						-- Still within reaction time, pretend we haven't noticed yet
-						return false
-					end
-				else
-					-- We can regain control, so clean up the tracker
-					local trackerKey = eventType .. "_" .. spellID
-					br.incapacitationTracker[trackerKey] = nil
-				end
-			end
-		end
-	else
-		-- No loss of control events, clear all trackers
-		br.incapacitationTracker = {}
-	end
-	return false
-end
 
 -- BR's notion of "in combat". For the player this also honours the "Ignore Combat" and
 -- "Tank Aggro = Player Aggro" options, and treats the player as in combat while grouped

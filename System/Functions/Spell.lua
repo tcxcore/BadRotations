@@ -357,6 +357,7 @@ end
 
 function spell:getChargesFrac(spellID, chargeMax)
 	local chargeInfo = br.game.C_Spell.GetSpellCharges(spellID)
+	if chargeInfo == nil then return 0 end -- a spell without charges (the game gives no table)
 	local charges, maxCharges, start, duration = chargeInfo.currentCharges, chargeInfo.maxCharges,
 		chargeInfo.cooldownStartTime, chargeInfo.cooldownDuration
 	if chargeMax == nil then chargeMax = false end
@@ -425,6 +426,7 @@ end
 -- Full RechargeTime of a Spell/dump getFullRechargeTime(214579)
 function spell:getFullRechargeTime(spellID)
 	local chargeInfo = br.game.C_Spell.GetSpellCharges(spellID)
+	if chargeInfo == nil then return 0 end -- a spell without charges (the game gives no table)
 	local charges, maxCharges, chargeStart, chargeDuration = chargeInfo.currentCharges, chargeInfo.maxCharges,
 		chargeInfo.cooldownStartTime, chargeInfo.cooldownDuration
 	if charges then
@@ -451,14 +453,16 @@ function spell:getGCDSpellID()
 	return class and list.byClass[class] or list.byClass.DRUID
 end
 
+-- max: the full GCD. 1 s on Energy (Rogues, Cat Form, Brewmaster and Windwalker), else 1.5 s less haste, down to the
+-- client's floor (rules.minGlobalCooldown). By the power
+-- you use, not names: the class and spec names are the client's language (a German Rogue read 1.5 s).
 function spell:getGlobalCD(max)
-	local currentSpecName = br.loader.selectedSpec
-	if currentSpecName == "" then currentSpecName = "Initial" end
 	if max == true then
-		if currentSpecName == "Feral" or currentSpecName == "Brewmaster" or currentSpecName == "Windwalker" or br.game.UnitClass("player") == "Rogue" then
+		local powerType = br.game.Enum and br.game.Enum.PowerType
+		if powerType and powerType.Energy ~= nil and br.game.UnitPowerType("player") == powerType.Energy then
 			return 1
 		else
-			return math.max(math.max(1, 1.5 / (1 + br.game.UnitSpellHaste("player") / 100)), 0.75)
+			return math.max(br.client.rules.minGlobalCooldown or 1, 1.5 / (1 + br.game.UnitSpellHaste("player") / 100))
 		end
 	end
 	return br.functions.spell:getSpellCD(spell:getGCDSpellID())
@@ -636,6 +640,7 @@ end
 
 function spell:getRecharge(spellID, chargeMax)
 	local chargeInfo = br.game.C_Spell.GetSpellCharges(spellID)
+	if chargeInfo == nil then return 0 end -- a spell without charges (the game gives no table)
 	local charges, maxCharges, chargeStart, chargeDuration = chargeInfo.currentCharges, chargeInfo.maxCharges,
 		chargeInfo.cooldownStartTime, chargeInfo.cooldownDuration
 	if chargeMax then return chargeDuration end

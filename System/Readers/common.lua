@@ -89,21 +89,6 @@ function common:commonReaders()
 	-- 	end
 	-- end
 	-- Frame:SetScript("OnEvent", Eclipse)
-	----------------------
-	--[[ timer Frame --]]
-	br.game.CreateFrame("Frame"):SetScript(
-		"OnUpdate",
-		function()
-			if br.uiDropdownTimer ~= nil then
-				br.uiTimerStarted = br.game.GetTime()
-			end
-			if br.uiTimerStarted and br.game.GetTime() - br.uiTimerStarted >= 0.5 then
-				br.game.clearChilds(br.uiDropdownTimer)
-				br.uiDropdownTimer = false
-				br.uiTimerStarted = nil
-			end
-		end
-	)
 	-----------------------
 	--[[ Merchant Show --]]
 	Frame = _merchantFrame  -- pre-registered at module load time
@@ -120,9 +105,6 @@ function common:commonReaders()
 	Frame = _regenDisFrame  -- pre-registered at module load time
 	local function EnteringCombat(_, event, _)
 		if event == "PLAYER_REGEN_DISABLED" then
-			-- here we should manage stats snapshots
-			br.AgiSnap = br.functions.misc:getAgility()
-
 			br.functions.combat:setInCombat(true)
 			br.ui.chatOverlay:Show("|cffFF0000Entering Combat")
 		end
@@ -133,24 +115,9 @@ function common:commonReaders()
 	Frame = _regenEnFrame  -- pre-registered at module load time
 	local function LeavingCombat(_, event, _)
 		if event == "PLAYER_REGEN_ENABLED" then
-			-- start loot manager
-			if br.lM then
-				if not br.game.IsMounted("player") then
-					br.lM.shouldLoot = true
-					br.lM.looted = 0
-				end
-			end
-			br.potionReuse = true
-			br.AgiSnap = 0
-			br.usePot = true
 			br.functions.combat:setInCombat(false)
 			br.ui.chatOverlay:Show("|cff00FF00Leaving Combat")
 			-- clean up out of combat
-			br.Rip_sDamage = {}
-			br.Rake_sDamage = {}
-			br.Thrash_sDamage = {}
-			br.petAttacking = false
-			br.game.wipe(br.readers.combatLog.debuffTracker)
 		end
 	end
 	Frame:SetScript("OnEvent", LeavingCombat)
@@ -164,34 +131,6 @@ function common:commonReaders()
 		local param = br.game.GetGameMessageInfo(errorType)
 		local lastError = common.lastError
 		lastError.key, lastError.message, lastError.at = param, message, br.game.GetTime()
-		--br.game.print("|cffFF0000UI Error: " .. errorType .. " - " .. param)
-		if param == "ERR_PET_SPELL_DEAD" then
-			br.data.settings[br.loader.selectedSpec]["Pet Dead"] = true
-			br.data.settings[br.loader.selectedSpec]["Pet Whistle"] = false
-		end
-		if param == "PETTAME_NOTDEAD" .. "." then
-			br.data.settings[br.loader.selectedSpec]["Pet Dead"] = false
-			br.data.settings[br.loader.selectedSpec]["Pet Whistle"] = true
-		end
-		if param == "SPELL_FAILED_ALREADY_HAVE_PET" then
-			br.data.settings[br.loader.selectedSpec]["Pet Dead"] = true
-			br.data.settings[br.loader.selectedSpec]["Pet Whistle"] = false
-		end
-		if param == "PETTAME_CANTCONTROLEXOTIC" .. "." then
-			if br.data.settings[br.loader.selectedSpec]["Box PetManager"] < 5 then
-				br.data.settings[br.loader.selectedSpec]["Box PetManager"] = br.data.settings[br.loader.selectedSpec]
-				["Box PetManager"] + 1
-			else
-				br.data.settings[br.loader.selectedSpec]["Box PetManager"] = 1
-			end
-		end
-		if param == "PETTAME_NOPETAVAILABLE" .. "." then
-			br.data.settings[br.loader.selectedSpec]["Pet Dead"] = false
-			br.data.settings[br.loader.selectedSpec]["Pet Whistle"] = true
-		end
-		if param == "SPELL_FAILED_TARGET_NO_WEAPONS" then
-			br.functions.unit.isDisarmed = true
-		end
 	end
 	Frame:SetScript("OnEvent", UiErrorMessages)
 	---------------------------
@@ -369,11 +308,9 @@ function common:commonReaders()
 			-- 278 = "Your Pet is not Dead" / "Your pet is dead. Use Revive Pet"
 			if errorMsg == 278 then
 				local revive = br.functions.spell:getName(50769) -- Used for string matching error messasge.
-				local match = string.find(messageErr, revive) ~= nil
-				if match then
-					br.readers.combatLog.deadPet = true
-				else
-					br.readers.combatLog.deadPet = false
+				-- 50769 isn't on every flavour (nil on Forever), and the message can be secret: skip then
+				if revive and messageErr and br.functions.misc:canUseValue(messageErr) then
+					br.readers.combatLog.deadPet = string.find(messageErr, revive, 1, true) ~= nil
 				end
 			end
 			if not br.functions.unit:GetUnitIsDeadOrGhost("player") and (br.functions.unit:GetUnitIsDeadOrGhost("pet") or not br.functions.unit:GetUnitExists("pet")) and (errorMsg == 51 or errorMsg == 203) then --or errorMsg == 277 or errorMsg == 275 then

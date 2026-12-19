@@ -297,40 +297,12 @@ local function handler(message, editbox)
 				elseif not notOnCD then
 					br.log:say("Queue", br.log.highlight(spellName) .. " not added, cooldown greater than gcd")
 				else
-					if #br.engines.cast.queue == 0 and notOnCD then
-						br.game.tinsert(
-							br.engines.cast.queue,
-							{
-								id = spellId,
-								name = spellName,
-								target = targetUnit,
-								castType = specialCast,
-								minUnits = minCount,
-								effectRng = range
-							}
-						)
+					if br.engines.cast:queuedIndex(spellId) then
+						br.log:say("Queue", br.log.highlight(spellName) .. " is already queued")
+					elseif notOnCD then
+						br.game.tinsert(br.engines.cast.queue, { id = spellId, name = spellName, target = targetUnit,
+							castType = specialCast, minUnits = minCount, effectRng = range })
 						br.log:say("Queue", "Added " .. br.log.highlight(spellName))
-					elseif #br.engines.cast.queue ~= 0 then
-						for i = 1, #br.engines.cast.queue do
-							if spellId == br.engines.cast.queue[i].id then
-								br.log:say("Queue", br.log.highlight(spellName) .. " is already queued")
-								break
-							elseif notOnCD then
-								br.game.tinsert(
-									br.engines.cast.queue,
-									{
-										id = spellId,
-										name = spellName,
-										target = targetUnit,
-										castType = specialCast,
-										minUnits = minCount,
-										effectRng = range
-									}
-								)
-								br.log:say("Queue", "Added " .. br.log.highlight(spellName))
-								break
-							end
-						end
 					end
 				end
 			end
@@ -377,13 +349,13 @@ local function handler(message, editbox)
 		end
 		if unit then
 			local unitName = br.game.UnitName(unit)
-			local unitGUID = br.game.UnitGUID(unit)
-			if br.engines.healingEngineCollections.SpecialHealUnitList[unitGUID] ~= nil then
-				br.engines.healingEngineCollections.SpecialHealUnitList[unitGUID] = nil
+			local npcID = br.functions.unit:GetObjectID(unit) -- the list is keyed by NPC ID (HealingEngine's HealCheck)
+			if br.engines.healingEngineCollections.SpecialHealUnitList[npcID] ~= nil then
+				br.engines.healingEngineCollections.SpecialHealUnitList[npcID] = nil
 				br.log:say("Healing", br.log.highlight(unitName) .. " removed from the special heal list")
 			else
 				br.log:say("Healing", br.log.highlight(unitName) .. " added to the special heal list")
-				br.engines.healingEngineCollections.SpecialHealUnitList[unitGUID] = unitName
+				br.engines.healingEngineCollections.SpecialHealUnitList[npcID] = unitName
 			end
 		else
 			br.game.print("No Target Found.  Please Select a Target Before Adding")
@@ -559,40 +531,4 @@ local function handler(message, editbox)
 	end
 end
 
--- macro used to gather caster/spell/buff on our actual target
-SLASH_dumpInfo1 = "/dumpinfo"
-local function dumpInfo(msg, editbox)
-	-- find unit in our engines
-	for k, _ in pairs(br.engines.enemiesEngine.enemy) do
-		if br.engines.enemiesEngine.enemy[k].guid == br.game.UnitGUID("target") then
-			_G.targetInfo = {}
-			_G.targetInfo.name = br.game.UnitName("target")
-			local thisUnit = br.engines.enemiesEngine.enemy[k].unit
-			_G.targetInfo.unitID = thisUnit.id
-			local auras = br.game.C_UnitAuras
-			local function auraName(info) return info and info.name end
-			local buff1 = auraName(auras.GetBuffDataByIndex("target", 1))
-			local buff2 = auraName(auras.GetBuffDataByIndex("target", 2))
-			local deBuff1 = auraName(auras.GetDebuffDataByIndex("target", 1))
-			local deBuff2 = auraName(auras.GetDebuffDataByIndex("target", 2))
-			if buff1 then
-				_G.targetInfo.buff1 = buff1
-			end
-			if buff2 then
-				_G.targetInfo.buff2 = buff2
-			end
-			if deBuff1 then
-				_G.targetInfo.deBuff1 = deBuff1
-			end
-			if deBuff2 then
-				_G.targetInfo.deBuff2 = deBuff2
-			end
-			br.game.RunMacroText("/dump targetInfo")
-			_G.targetInfo = {}
-			break
-		end
-	end
-end
-
 br.game.SlashCmdList["BR"] = handler
-br.game.SlashCmdList.dumpInfo = dumpInfo

@@ -119,7 +119,6 @@ end
 -- BR API Locals - Many of these are located from System/API, this is a sample of commonly used ones but no all inclusive
 local mana
 local imbueKeys = { "rockbiterWeapon", "flametongueWeapon", "frostbrandWeapon", "windfuryWeapon" } -- index matches MH/OH dropdown (1-4); index 5 = None
-local var = {}
 -- General Locals - Common Non-BR API Locals used in profiles
 local haltProfile
 local profileStop
@@ -128,7 +127,7 @@ local actionList = {}
 
 
 -----------------
---- Functions --- -- List all profile specific custom functions here
+--- Functions ---
 -----------------
 
 
@@ -232,7 +231,7 @@ end -- End Action List - Defensive
 
 -- * Action List - Interrupts
 actionList.Interrupts = function()
-    if ui.useInterrupt() and util.timer("Interrupts", unit.gcd(true)) then
+    if ui.useInterrupt() then
         local thisUnit
         -- * Earth Shock (20-yard instant interrupt, locks spell school for 2 sec)
         for i = 1, #enemies.yards20 do
@@ -336,7 +335,8 @@ actionList.TotemManagement = function()
         or (not inCombat and airDist > airRedropDist and totem.air.remain() < 60)
     )
     if totemTwisting and buffManaOk and buffTTDOk then
-        -- Totem Twisting: WF applies a 10s weapon enchant that persists after the totem is replaced.
+        -- * Totem Twisting
+        -- WF applies a 10s weapon enchant that persists after the totem is replaced.
         -- Cycle: drop WF → drop GoA (enchant still ticking) → re-drop WF at ~9s → repeat.
         -- Mana floor: below 40% mana fall back to static air totem to conserve resources.
         if buffTrigger and standing and cast.able.windfuryTotem("player")
@@ -501,13 +501,14 @@ actionList.Combat = function()
     if (unit.inCombat() or (not unit.inCombat() and unit.valid(units.dyn5))) and not var.profileStop
         and unit.exists(units.dyn5) and cd.global.remain() == 0
     then
-        -- Start Attack
+        -- * Start Attack
         if not cast.auto.autoAttack() and unit.exists(units.dyn5) and not unit.deadOrGhost(units.dyn5) then
             unit.startAttack()
             ui.debug("Casting Auto Attack [Combat]")
             return true
         end
-        -- Multi-Target: Chain Lightning (Wowhead AoE primary — best AoE damage, especially in SS debuff window)
+        -- * Multi-Target
+        -- Chain Lightning (Wowhead AoE primary — best AoE damage, especially in SS debuff window)
         if ui.mode.rotation == 2 and cast.able.chainLightning() and not unit.moving()
             and #enemies.yards20 >= 3
         then
@@ -516,7 +517,8 @@ actionList.Combat = function()
                 return true
             end
         end
-        -- Multi-Target: spread Flame Shock across enemies (guide AoE step 3)
+        -- * Multi-Target
+        -- Spread Flame Shock across enemies (guide AoE step 3)
         if ui.mode.rotation == 2 and cast.able.flameShock() then
             for i = 1, #enemies.yards20 do
                 local aoeTarget = enemies.yards20[i]

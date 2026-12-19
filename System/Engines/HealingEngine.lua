@@ -77,14 +77,6 @@ if not healingEngine.metaTable1 then
 		end
 		return (br.game.GetTime() - healingEngine.groupSizeChangeTime) >= seconds
 	end
-	-- This is for those NPC units that need healing. Compare them against our list of Unit ID's
-	local function SpecialHealUnit(tar)
-		for i = 1, #br.engines.healingEngineCollections.SpecialHealUnitList do
-			if br.functions.unit:getGUID(tar) == br.engines.healingEngineCollections.SpecialHealUnitList[i] then
-				return true
-			end
-		end
-	end
 	-- We are checking if the user has a Debuff we either can not or don't want to heal them
 	local function CheckBadDebuff(tar)
 		-- Debuff records have the same shape on every client; stop at the first empty slot
@@ -116,7 +108,7 @@ if not healingEngine.metaTable1 then
 				br.game.UnitPhaseReason(tar) == nil) and
 				((br.functions.misc:isPlayer(tar) and br.game.UnitIsConnected(tar) and CheckBadDebuff(tar) and not br.game.UnitIsCharmed(tar) and not br.game.UnitIsOtherPlayersPet(tar)) or
 					((GetUnitIsUnit(tar,"pet") or br.game.UnitIsOtherPlayersPet(tar)) and br.functions.misc:getOptionCheck("Heal Pets")) or
-					br.engines.healingEngineCollections.SpecialHealUnitList[tonumber(select(2, br.functions.unit:getGUID(tar)))] ~= nil)
+					br.engines.healingEngineCollections.SpecialHealUnitList[br.functions.unit:GetObjectID(tar)] ~= nil) -- by NPC ID, as listed
 		 then
 			return true
 		else
@@ -370,7 +362,9 @@ if not healingEngine.metaTable1 then
 		-- Adding the user and functions we just created to this cached version in case we need it again
 		-- This will also serve as a good check for if the unit is already in the table easily
 		--Print(UnitName(unit), select(2, br.functions.unit:getGUID(unit)))
-		healingEngine.memberSetup.cache[select(2, o:nGUID())] = o
+		-- a member out of view has no GUID yet: keyed by "", it would stand in for every other one out of view
+		local _, short = o:nGUID()
+		if short ~= "" then healingEngine.memberSetup.cache[short] = o end
 		return o
 	end
 	-- Setting up the tables on either Wipe or Initial Setup
@@ -413,7 +407,6 @@ if not healingEngine.metaTable1 then
 							end
 						end
 						tinsert(br.engines.healingEngine.friend, SpecialCase)
-						br.engines.healingEngineCollections.SavedSpecialTargets[SpecialTargets[p]] = select(2, br.functions.unit:getGUID(SpecialTargets[p]))
 					end
 				end
 			end
@@ -471,6 +464,13 @@ if not healingEngine.metaTable1 then
 end
 
 -- Before the profile runs, so heal decisions see this tick's group health
+-- "HE Active" unticked: still once a second, because unit.lowest, the tank list and the dead-member lookup read
+-- the members' health, role and distance whatever the option says
+local slowUpdateAt
 br.lifecycle:onTick(20, "healing engine", function()
-	if br.functions.misc:isChecked("HE Active") then healingEngine.friend:Update() end
+	local now = br.game.GetTime()
+	if br.functions.misc:isChecked("HE Active") or slowUpdateAt == nil or now - slowUpdateAt >= 1 then
+		slowUpdateAt = now
+		healingEngine.friend:Update()
+	end
 end)
