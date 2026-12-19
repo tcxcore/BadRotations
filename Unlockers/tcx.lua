@@ -399,9 +399,19 @@ local function ensureMediaAssets(addonRoot)
 	end
 end
 
--- 注册 TCX 解锁器适配器（置于最高优先级）
-br.unlockers:registerAdapter("TCX", function(unlockers)
+-- 安装所有 TCX 解锁器函数到 br.game（幂等执行：在文件加载期立即预挂载一次，确保后续模块如 HealingEngine.lua
+-- 在加载顶层执行 local UnitHealth = br.game.UnitHealth 时捕获到已封装的抗 Taint / Secret 解包版本）
+local apiInstalled = false
+local cachedAddonRoot = nil
+
+local function installTCXFunctions(unlockers)
 	if Omni == nil then return false end
+	if apiInstalled then
+		unlockers.nativeAppend = true
+		unlockers.raw = Omni
+		return true
+	end
+	apiInstalled = true
 
 	local b = br.game
 	local strfind = string.find
@@ -1023,7 +1033,37 @@ br.unlockers:registerAdapter("TCX", function(unlockers)
 		end
 	end
 
-	-- 高频无副作用特化函数（避免不必要的 mouseover 切换开销）
+	-- 高频无副作用特化函数（优先走 TCX 底层内存直读：零 Secret 标记、零 Taint、零 mouseover 切换开销）
+	if Omni.ObjectHealth then
+		local fallbackUnitHealth = nativeGlobals.UnitHealth and makeSafeCaller("UnitHealth", nativeGlobals.UnitHealth) or nil
+		b.UnitHealth = function(unit)
+			if unit == nil then return 0 end
+			if Omni.Object(unit) ~= nil then
+				local hp = Omni.ObjectHealth(unit)
+				if type(hp) == "number" then return hp end
+			end
+			if fallbackUnitHealth then
+				return callWithSingleUnit(fallbackUnitHealth, unit) or 0
+			end
+			return 0
+		end
+	end
+
+	if Omni.ObjectMaxHealth then
+		local fallbackUnitHealthMax = nativeGlobals.UnitHealthMax and makeSafeCaller("UnitHealthMax", nativeGlobals.UnitHealthMax) or nil
+		b.UnitHealthMax = function(unit)
+			if unit == nil then return 0 end
+			if Omni.Object(unit) ~= nil then
+				local maxHp = Omni.ObjectMaxHealth(unit)
+				if type(maxHp) == "number" then return maxHp end
+			end
+			if fallbackUnitHealthMax then
+				return callWithSingleUnit(fallbackUnitHealthMax, unit) or 0
+			end
+			return 0
+		end
+	end
+
 	b.UnitGUID = function(unit)
 		return getUnitGUID(unit)
 	end
@@ -1356,7 +1396,11 @@ br.unlockers:registerAdapter("TCX", function(unlockers)
 	-- 注意：BR 通过 GetWoWDirectory() .. sep .. "BadRotations" 拼接插件目录；
 	-- 此处返回相对于 TCX-Omni 运行目录的 "scripts"（不能返回魔兽客户端 _retail_ 目录）
 	------------------------------------------------------------------------------------------------
-	local addonName = (br.loader and br.loader.addonName) or "BadRotations"
+	br.loader = br.loader or {}
+	if br.loader.addonName == nil then
+		br.loader.addonName = "BadRotations"
+	end
+	local addonName = br.loader.addonName
 	local scriptsRoot = "scripts"
 	if Omni.FileExists and not Omni.FileExists(scriptsRoot .. "/" .. addonName .. "/" .. addonName .. ".toc") then
 		local listDirs = Omni.ListDirectories or Omni.ListFolders
@@ -1436,14 +1480,29 @@ br.unlockers:registerAdapter("TCX", function(unlockers)
 		return names
 	end
 
-	-- 自动检测并同步 UI 材质与字体至魔兽客户端 Interface/AddOns/Media
-	pcall(ensureMediaAssets, addonRoot)
-
+	cachedAddonRoot = addonRoot
 	unlockers.nativeAppend = true
 	unlockers.raw = Omni
+	return true
+end
+
+-- 在 TOC 加载阶段立即预挂载解锁器 API，避免后续模块顶层局部变量缓存到未解包的客户端原始函数
+if Omni ~= nil then
+	installTCXFunctions(br.unlockers)
+end
+
+-- 注册 TCX 解锁器适配器（置于最高优先级，供 Bootstrap 首帧正式激活与输出状态）
+br.unlockers:registerAdapter("TCX", function(unlockers)
+	if not installTCXFunctions(unlockers) then return false end
+
+	-- 自动检测并同步 UI 材质与字体至魔兽客户端 Interface/AddOns/Media
+	if cachedAddonRoot then
+		pcall(ensureMediaAssets, cachedAddonRoot)
+	end
+
 	if not announcedLoaded then
 		announcedLoaded = true
-		b.print("TCX 解锁器已加载")
+		br.game.print("TCX 解锁器已加载")
 	end
 	return true
 end)

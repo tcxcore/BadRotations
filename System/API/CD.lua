@@ -11,6 +11,7 @@ local _, br = ...
 -- The spell a cooldown is read from (the global cooldown's spell for "global"), and whether the player's
 -- level has reached the level it's learned at
 local function cooldownSpell(spell, id)
+    if id == 0 and spell ~= "global" then return 0, false end
     local spellID = spell == "global" and br.functions.spell:getGCDSpellID() or br.functions.spell:currentRank(id)
     return spellID, br.functions.spell:isLevelReached(spellID)
 end

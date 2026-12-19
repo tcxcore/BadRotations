@@ -177,6 +177,16 @@ local function buildAbilities(rotation)
         br.api.build.cd(profile, spell, resolvedID)
         br.api.build.spell(profile, spell, resolvedID, id)
     end
+    -- 为在 12.0 Midnight 等版本中由主动改为被动的已登记天赋（如唤魔师 firestorm / shatteringStar / unravel）补齐 id=0 安全桩函数，
+    -- 与 Types/generate.lua 的类型契约保持一致：所有 cast.able.<talent> 安全返回 false，避免循环脚本调用 nil 崩溃
+    for spell in pairs(rotation.talentIDs or {}) do
+        if spells.abilities[spell] == nil then
+            br.api.build.cast(profile, spell, 0, 0)
+            br.api.build.charges(profile.charges, spell, 0)
+            br.api.build.cd(profile, spell, 0)
+            br.api.build.spell(profile, spell, 0, 0)
+        end
+    end
     -- cast.racial / cast.able.racial exist even when the race has no racial
     local cast = profile.cast
     if cast.able == nil then cast.able = {} end

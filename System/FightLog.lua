@@ -140,6 +140,7 @@ end
 -- Drinking and eating from the player's buffs: a period opens when the buff appears, closes when it goes
 local function updateRestBuffs()
 	local now, unitFns = GetTime(), br.functions.unit
+	if unitFns == nil then return end
 	local drinking, eating = unitFns:isDrinking("player"), unitFns:isEating("player")
 	if drinking and not rest.drinkSince then rest.drinkSince = now
 	elseif not drinking and rest.drinkSince then rest.drinking = rest.drinking + now - rest.drinkSince; rest.drinkSince = nil end

@@ -899,8 +899,8 @@ actionList.PreCombat = function()
                 end
             end
             -- Living Flame
-            -- living_flame,if=!talent.firestorm
-            if cast.able.livingFlame("target") and not talent.firestorm and var.moveCast and not cast.current.livingFlame() then
+            -- living_flame,if=!talent.firestorm (12.0 Midnight 中 firestorm 已改为被动天赋，不可主动施放时直接由活化烈焰起手)
+            if cast.able.livingFlame("target") and not cast.able.firestorm("target", "ground", 1, 8) and var.moveCast and not cast.current.livingFlame() then
                 if cast.livingFlame("target") then
                     ui.debug("Casting Living Flame [Pre-Combat]")
                     return true
